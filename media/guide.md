@@ -114,6 +114,7 @@ Below is the **editor** (CodeMirror):
   
   Each kind has its own icon. Names come from the same cache as the sidebar, warmed as soon as connection and database are set.
 - **Run** (`Ctrl+Enter`) and **Cancel**. While a query runs you see a *Running…* indicator; Cancel stops the job.
+- **Run a part of the editor**: select some text and the button becomes **Run selection** — only the selected text is sent, the rest of the editor is not executed. With nothing selected, Run sends the whole editor.
 - The editor can be resized by dragging its bottom edge. The panel remembers your connection, database and query across reloads.
 
 **Query history** (below the results) keeps your last 50 queries — text, tenant, connection, database and success flag, **never the results**. Click an entry to load it into the editor *without* running; click its ▶ to load **and** run. Entries from another tenant switch to that tenant first.
@@ -244,7 +245,7 @@ All commands are in the Command Palette under **GatePulse:**.
 | Sign Out | Forget the session; the next run asks you to sign in again. |
 | Open Documentation | Opens this guide. |
 
-Shortcuts in the editor: `Ctrl+Enter` run, `Ctrl+Space` autocomplete.
+Shortcuts in the editor: `Ctrl+Enter` run (the selection if there is one, otherwise the whole editor), `Ctrl+Space` autocomplete.
 
 ## 10. Privacy and security
 
