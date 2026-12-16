@@ -692,75 +692,88 @@ export class SqlPanel {
   <title>GatePulse SQL</title>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark"><i class="codicon codicon-database"></i></span>
-      <span class="brand-title">GatePulse</span>
-    </div>
-    <div class="topbar-actions">
-      <button id="newTab" class="icon-btn ghost" title="New query tab (same connection and database)"><i class="codicon codicon-new-file"></i></button>
-      <button id="openGuide" class="icon-btn ghost" title="Open the GatePulse guide"><i class="codicon codicon-book"></i></button>
-      <button id="showLogs" class="icon-btn ghost" title="Show GatePulse logs"><i class="codicon codicon-output"></i></button>
-      <button id="openSettings" class="icon-btn ghost" title="GatePulse settings"><i class="codicon codicon-gear"></i></button>
-    </div>
-  </header>
-
-  <div id="configProblems" class="banner hidden"></div>
-
-  <section class="context-bar">
-    <div class="ctx">
-      <div class="ctx-head">
-        <label for="tenantSelect"><i class="codicon codicon-organization"></i> Tenant</label>
-        <button id="envBadge" class="env-badge hidden" type="button" title="Change this tenant's environment badge"></button>
-      </div>
-      <div class="with-button">
-        <select id="tenantSelect"></select>
-        <button id="addTenant" class="icon-btn secondary" title="Add a tenant"><i class="codicon codicon-add"></i></button>
-      </div>
-    </div>
-    <div class="ctx">
-      <label for="connectionSelect"><i class="codicon codicon-plug"></i> Connection</label>
-      <div class="with-button">
-        <select id="connectionSelect"></select>
-        <button id="refreshConnections" class="icon-btn secondary" title="Refresh the connection list"><i class="codicon codicon-refresh"></i></button>
-      </div>
-      <input id="connectionGuid" class="hidden" spellcheck="false" placeholder="Connection GUID: 00000000-0000-0000-0000-000000000000">
-    </div>
-    <div class="ctx">
-      <label for="databaseName"><i class="codicon codicon-server"></i> Database</label>
-      <div class="with-button">
-        <select id="databaseSelect"></select>
-        <button id="refreshDatabases" class="icon-btn secondary" title="Refresh the database list"><i class="codicon codicon-refresh"></i></button>
-      </div>
-      <input id="databaseName" class="hidden" spellcheck="false" placeholder="Database name (default: master)">
-      <div id="databaseHint" class="field-hint hidden"></div>
-    </div>
-  </section>
-
-  <section class="card editor-card">
-    <div class="card-toolbar">
-      <span class="card-title"><i class="codicon codicon-code"></i> Query</span>
-      <span id="status" class="status hidden"><span class="spinner"></span><span id="statusText">Running…</span><span id="elapsed" class="elapsed"></span></span>
+  <div class="shell">
+    <header class="toolbar">
+      <button id="run" class="primary run-btn"><i class="codicon codicon-play"></i><span id="runLabel">Run</span><kbd>Ctrl+Enter</kbd></button>
+      <button id="cancel" class="stop-btn hidden" disabled><i class="codicon codicon-debug-stop"></i>Stop</button>
+      <span class="on">on</span>
+      <button id="envBadge" class="env-badge hidden" type="button" title="Change this tenant's environment badge"></button>
+      <select id="tenantSelect" class="crumb" aria-label="Tenant" title="Tenant of this tab"></select>
+      <i class="codicon codicon-chevron-right crumb-sep" aria-hidden="true"></i>
+      <select id="connectionSelect" class="crumb" aria-label="Connection" title="Connection"></select>
+      <input id="connectionGuid" class="crumb-input hidden" spellcheck="false" aria-label="Connection GUID" placeholder="Connection GUID">
+      <i class="codicon codicon-chevron-right crumb-sep" aria-hidden="true"></i>
+      <select id="databaseSelect" class="crumb crumb-strong" aria-label="Database" title="Database of this tab"></select>
+      <input id="databaseName" class="crumb-input hidden" spellcheck="false" aria-label="Database name" placeholder="Database (default: master)">
+      <i id="databasesLoading" class="codicon codicon-loading codicon-modifier-spin crumb-loading hidden" title="Loading databases…"></i>
       <span class="spacer"></span>
-      <button id="cancel" class="secondary" disabled><i class="codicon codicon-debug-stop"></i> Cancel</button>
-      <button id="run" class="primary"><i class="codicon codicon-play"></i> <span id="runLabel">Run</span> <kbd>Ctrl+Enter</kbd></button>
-    </div>
-    <div id="queryEditor" class="query-editor"></div>
-  </section>
+      <button id="newTab" title="New query tab on the same tenant, connection and database"><i class="codicon codicon-add"></i>New tab</button>
+      <div class="more">
+        <button id="more" class="icon-btn" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" title="More actions"><i class="codicon codicon-ellipsis"></i></button>
+        <div id="moreMenu" class="menu hidden" role="menu">
+          <button id="addTenant" role="menuitem"><i class="codicon codicon-organization"></i>Add a tenant</button>
+          <button id="refreshConnections" role="menuitem"><i class="codicon codicon-refresh"></i>Refresh connections</button>
+          <button id="refreshDatabases" role="menuitem"><i class="codicon codicon-refresh"></i>Refresh databases</button>
+          <button id="openGuide" role="menuitem"><i class="codicon codicon-book"></i>Open the guide</button>
+          <button id="showLogs" role="menuitem"><i class="codicon codicon-output"></i>Show logs</button>
+          <button id="openSettings" role="menuitem"><i class="codicon codicon-gear"></i>Settings</button>
+        </div>
+      </div>
+    </header>
 
-  <section id="alertBanner" class="alert-banner hidden"></section>
-  <section id="error" class="error hidden"></section>
-  <section id="result">
-    <div id="resultEmpty" class="empty-state">
-      <i class="codicon codicon-table"></i>
-      <p>Your query results will appear here.</p>
-    </div>
-  </section>
+    <div id="configProblems" class="banner hidden"></div>
+    <div id="databaseHint" class="field-hint hidden"></div>
 
-  <details id="history" class="card history hidden">
-    <summary>Query history</summary>
-    <ul id="historyList"></ul>
-  </details>
+    <div id="queryEditor" class="query-editor">
+      <div id="selectionHint" class="selection-hint hidden"></div>
+    </div>
+    <div id="splitter" class="splitter" role="separator" aria-orientation="horizontal" aria-label="Resize the editor" tabindex="0"></div>
+
+    <section class="pane">
+      <div class="pane-tabs" role="tablist">
+        <button id="tabResults" class="tab" role="tab" aria-selected="true">Results <span id="rowBadge" class="count hidden"></span></button>
+        <button id="tabHistory" class="tab" role="tab" aria-selected="false">History</button>
+        <div id="resultTools" class="result-tools hidden">
+          <input id="rowFilter" type="text" spellcheck="false" aria-label="Filter rows" placeholder="Filter rows…">
+          <button id="copyRows" title="Copy the rows shown, with their headers"><i class="codicon codicon-copy"></i><span id="copyLabel">Copy</span></button>
+          <button id="exportCsv" title="Export the rows shown (filter and sort applied)"><i class="codicon codicon-desktop-download"></i>Export CSV</button>
+        </div>
+      </div>
+      <div id="paneBody" class="pane-body">
+        <div id="resultsView" class="view" role="tabpanel">
+          <div class="results-scroll">
+            <section id="alertBanner" class="alert-banner hidden"></section>
+            <section id="error" class="error hidden"></section>
+            <div id="emptyState" class="empty-state">
+              <i class="codicon codicon-table empty-icon" aria-hidden="true"></i>
+              <p id="emptyTitle" class="empty-title">Your query results will appear here.</p>
+              <p id="emptyHint">Press Ctrl+Enter to run. Select part of the text to run only that part.</p>
+              <button id="emptyAddTenant" class="primary hidden">Add a tenant</button>
+            </div>
+            <section id="result"></section>
+          </div>
+        </div>
+        <div id="historyView" class="view history-view hidden" role="tabpanel">
+          <input id="historySearch" type="text" spellcheck="false" aria-label="Search history" placeholder="Search history by text, tenant or database…">
+          <div id="historyList" class="history-scroll"></div>
+        </div>
+        <div id="status" class="running-layer hidden" role="status">
+          <div class="running-card">
+            <div class="running-head"><b id="statusText">Preparing…</b><span id="elapsed" class="elapsed"></span></div>
+            <ol id="steps" class="steps">
+              <li>Signing in to Fabric</li>
+              <li>Starting the pipeline</li>
+              <li>Waiting in the Fabric queue</li>
+              <li>Running the query</li>
+              <li>Reading the result</li>
+            </ol>
+            <div id="runningNote" class="running-note hidden">Your previous result stays here until the new one arrives.</div>
+          </div>
+        </div>
+      </div>
+      <footer id="footer" class="pane-footer"></footer>
+    </section>
+  </div>
 
   <script nonce="${nonce}" src="${media('vendor/codemirror/codemirror.js')}"></script>
   <script nonce="${nonce}" src="${media('vendor/codemirror/mode/sql/sql.js')}"></script>

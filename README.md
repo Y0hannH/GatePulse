@@ -15,7 +15,7 @@ The pipeline only receives a connection GUID as a parameter and executes your qu
 - **Object search** — a search box over every table, view, procedure and function of a database (magnifier on the database row).
 - **Script as CREATE** — right-click a view, procedure or function to open its `CREATE` script in an editor.
 - **SQL panel** — T-SQL editor with syntax highlighting and schema-aware autocomplete (`Ctrl+Space`, or automatically after a `.`).
-- **Results** — sortable, per-column filterable tables, with CSV export of the rows currently shown.
+- **Results** — sortable tables with a row filter, copy to clipboard and CSV export of the rows currently shown.
 - **Connection names, not GUIDs** — connections are listed from Fabric and shown by name; databases the login can't see in `sys.databases` can be added by hand.
 - **Automatic provisioning** — the generic pipeline is created in your workspace on first use and reused by everyone afterwards.
 - **Unsupported column types handled** — `varbinary`, `xml`, `geography`, `sql_variant`… can't cross the Lookup activity; GatePulse re-runs the query with those columns cast to text and tells you so.
@@ -54,7 +54,7 @@ GatePulse is not on the Marketplace. Build the `.vsix` and install it:
 ```bash
 npm install
 npm run vsix
-code --install-extension gatepulse-1.3.0.vsix
+code --install-extension gatepulse-1.4.0.vsix
 ```
 
 To try it from source instead, open this folder in VS Code and press **F5** to start an Extension Development Host.
@@ -69,7 +69,7 @@ The first run in a workspace creates the pipeline *GatePulse — Generic SQL Loo
 
 ## Documentation
 
-- **User guide** — [`media/guide.md`](media/guide.md): concepts, sidebar, panel, limits, settings, commands, privacy, troubleshooting. Also available in VS Code via `GatePulse: Open Documentation` or the book button in the panel.
+- **User guide** — [`media/guide.md`](media/guide.md): concepts, sidebar, panel, limits, settings, commands, privacy, troubleshooting. Also available in VS Code via `GatePulse: Open Documentation` or the **⋯** menu of a query tab.
 - [`V1-SCOPE.md`](V1-SCOPE.md) — product scope and design decisions (French).
 - [`docs/POC-VALIDATION.md`](docs/POC-VALIDATION.md) — notes from the original proof of concept and the measured Fabric behaviour (French, archived).
 
