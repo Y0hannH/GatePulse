@@ -176,7 +176,7 @@ GatePulse handles this for you:
 | hierarchyid | Text (`ToString()`) |
 | sql_variant | Text (`nvarchar(4000)`) |
 
-Limits of the automatic rewrite: queries starting with `WITH` (CTE) or `EXEC` are not rewritten; a result with unnamed or duplicate column names is not rewritten; and an `ORDER BY` without `TOP` inside a query that has to be wrapped is rejected by SQL Server. In those cases you keep the original error — cast the columns yourself (`CONVERT(varchar(max), col, 1)`, `CAST(col AS nvarchar(max))`, `col.STAsText()`) or leave them out. Turn the feature off with `gatepulse.autoConvertUnsupportedColumns`.
+Limits of the automatic rewrite: a query that can modify data or schema is never re-run, since its write would be sent a second time; queries starting with `WITH` (CTE) or `EXEC` are not rewritten; a result with unnamed or duplicate column names is not rewritten; and an `ORDER BY` without `TOP` inside a query that has to be wrapped is rejected by SQL Server. In those cases you keep the original error — cast the columns yourself (`CONVERT(varchar(max), col, 1)`, `CAST(col AS nvarchar(max))`, `col.STAsText()`) or leave them out. Turn the feature off with `gatepulse.autoConvertUnsupportedColumns`.
 
 ## 7. Limits to know about
 

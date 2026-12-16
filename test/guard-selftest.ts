@@ -6,6 +6,8 @@ import assert from 'assert';
 
 import type { TenantEntry } from '../src/core/config';
 import { buildConfigForTenant } from '../src/core/config';
+import { runSingle } from '../src/core/runQuery';
+import type { ScenarioContext } from '../src/core/scenarios';
 import { SessionPool } from '../src/core/sessionPool';
 import { findWriteOperations, isProductionEnvironment } from '../src/core/sqlGuard';
 
@@ -154,4 +156,48 @@ test('all() lists every session opened, for sign-out', () => {
   assert.strictEqual(pool.all().length, 2);
 });
 
-console.log('\nall guard self-tests passed');
+/** Runs `query` against a runner whose first run fails on an xml column; returns every text sent. */
+async function sentFor(query: string): Promise<string[]> {
+  const sent: string[] = [];
+  const logger = { child: () => logger, info() {}, warn() {}, error() {} };
+  const run = (rows: Record<string, unknown>[], failed = false) => ({
+    succeeded: !failed,
+    error: failed ? { kind: 'unsupportedType', message: 'DataTypeNotSupported' } : undefined,
+    activities: [{ rows }],
+    checks: [],
+  });
+  const runner = {
+    execute: async (p: { query: string }) => {
+      sent.push(p.query);
+      if (sent.length === 1) return run([], true);
+      if (p.query.includes('dm_exec_describe_first_result_set'))
+        return run([{ name: 'doc', system_type_name: 'xml' }]);
+      return run([]);
+    },
+  };
+  await runSingle(
+    { logger, runner, cfg: {}, client: {} } as unknown as ScenarioContext,
+    { connectionGuid: 'c', databaseName: 'd', query },
+    { autoConvertUnsupportedTypes: true },
+  );
+  return sent;
+}
+
+void (async () => {
+  console.log('--- automatic re-run after an unsupported column type ---');
+  const read = await sentFor('SELECT * FROM t');
+  assert.strictEqual(read.length, 3);
+  assert.match(read[2], /CAST|CONVERT|nvarchar/i);
+  console.log('✔ a read-only query is described, converted and run again');
+  for (const q of [
+    'SELECT * FROM t; DELETE FROM x',
+    'SELECT * FROM t;\nINSERT INTO x VALUES (1)',
+  ]) {
+    assert.deepStrictEqual(await sentFor(q), [q]);
+  }
+  console.log('✔ a batch that can write is sent once and never re-run');
+  console.log('\nall guard self-tests passed');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

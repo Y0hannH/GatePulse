@@ -23,6 +23,11 @@ All notable changes to GatePulse are documented here.
 - A tab whose tenant was removed from the settings refuses to run instead of falling back to another
   tenant.
 
+### Fixed
+- A query that can modify data is no longer re-run by the automatic conversion of unsupported
+  column types. In a batch such as `SELECT * FROM t; DELETE FROM x`, a `SELECT` failing on an `xml`
+  column used to send the whole batch again, `DELETE` included.
+
 ## [1.2.2] - 2026-12-16
 
 ### Fixed
