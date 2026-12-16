@@ -2,7 +2,7 @@
   "name": "gatepulse",
   "displayName": "GatePulse — SQL via Fabric Pipeline",
   "description": "Run ad hoc SQL from VS Code on any Microsoft Fabric-authorized connection — gateway (on-prem / IP-filtered) or cloud — through a generic Fabric pipeline, driven only by the Fabric REST API.",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "publisher": "evolve-data",
   "icon": "resources/icon.png",
   "license": "MIT",
@@ -502,7 +502,7 @@
     "lint": "eslint .",
     "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.{ts,tsx}\" \"test/**/*.ts\" \"*.js\"",
     "format:check": "prettier --check --no-error-on-unmatched-pattern \"src/**/*.{ts,tsx}\" \"test/**/*.ts\" \"*.js\"",
-    "test": "tsx test/mock-selftest.ts && tsx test/provision-selftest.ts && tsx test/convert-selftest.ts && tsx test/routines-selftest.ts && tsx test/guard-selftest.ts",
+    "test": "tsx test/mock-selftest.ts && tsx test/provision-selftest.ts && tsx test/convert-selftest.ts && tsx test/routines-selftest.ts && tsx test/guard-selftest.ts && tsx test/csv-selftest.ts",
     "vsix": "vsce package --no-dependencies",
     "cli": "node dist/cli.js",
     "validate": "node dist/cli.js all"

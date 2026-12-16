@@ -49,15 +49,20 @@ Every query is a pipeline job, so expect seconds, not milliseconds. See the guid
 
 ### Install
 
-GatePulse is not on the Marketplace. Build the `.vsix` and install it:
+Search for **GatePulse** in the Extensions view, or install it from:
+
+- the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=evolve-data.gatepulse) (VS Code),
+- [Open VSX](https://open-vsx.org/extension/evolve-data/gatepulse) (VSCodium and other compatible editors).
+
+Each [GitHub release](https://github.com/Y0hannH/GatePulse/releases) also has its `.vsix` attached. To build it yourself instead:
 
 ```bash
 npm install
 npm run vsix
-code --install-extension gatepulse-1.4.0.vsix
+code --install-extension gatepulse-1.4.1.vsix
 ```
 
-To try it from source instead, open this folder in VS Code and press **F5** to start an Extension Development Host.
+To try it from source without installing anything, open this folder in VS Code and press **F5** to start an Extension Development Host.
 
 ### First query
 
@@ -105,7 +110,7 @@ There is no separate server: the extension calls `src/core` directly. `npm test`
 
 ## Status
 
-Internal tool for data engineers, past its proof-of-concept stage and manually tested against a real Fabric tenant. Not published on the Marketplace.
+Internal tool for data engineers, past its proof-of-concept stage and manually tested against a real Fabric tenant. Published on the Visual Studio Marketplace and Open VSX.
 
 ## License
 

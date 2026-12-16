@@ -2,6 +2,16 @@
 
 All notable changes to GatePulse are documented here.
 
+## [1.4.1] - 2026-12-16
+
+### Fixed
+- **Export CSV** turned negative numbers into text: `-1250.50` was written as `'-1250.50` with a
+  leading quote, so spreadsheets left it out of sums. Numbers are now exported as numbers. Text that
+  a spreadsheet could read as a formula is still prefixed with a quote.
+- **Copy** follows the same rule as the export: text starting with `+`, such as a phone number,
+  keeps its `+` when pasted into a spreadsheet.
+- README: install instructions for the Marketplace and Open VSX.
+
 ## [1.4.0] - 2026-12-16
 
 ### Changed
