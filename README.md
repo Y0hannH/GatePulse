@@ -110,7 +110,7 @@ There is no separate server: the extension calls `src/core` directly. `npm test`
 
 ## Status
 
-Tool for data engineers, past its proof-of-concept stage and manually tested against a real Fabric tenant. Published on the Visual Studio Marketplace and Open VSX.
+Internal tool for data engineers, past its proof-of-concept stage and manually tested against a real Fabric tenant. Published on the Visual Studio Marketplace and Open VSX.
 
 ## License
 
