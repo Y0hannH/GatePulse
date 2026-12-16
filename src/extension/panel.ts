@@ -514,7 +514,7 @@ export class SqlPanel {
       <span id="status" class="status hidden"><span class="spinner"></span><span id="statusText">Running…</span><span id="elapsed" class="elapsed"></span></span>
       <span class="spacer"></span>
       <button id="cancel" class="secondary" disabled><i class="codicon codicon-debug-stop"></i> Cancel</button>
-      <button id="run" class="primary"><i class="codicon codicon-play"></i> Run <kbd>Ctrl+Enter</kbd></button>
+      <button id="run" class="primary"><i class="codicon codicon-play"></i> <span id="runLabel">Run</span> <kbd>Ctrl+Enter</kbd></button>
     </div>
     <div id="queryEditor" class="query-editor"></div>
   </section>

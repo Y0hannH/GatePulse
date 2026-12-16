@@ -2,6 +2,13 @@
 
 All notable changes to GatePulse are documented here.
 
+## [1.2.2] - 2026-12-16
+
+### Fixed
+- **Run** and `Ctrl+Enter` now execute only the selected text when there is a selection. They used
+  to send the whole editor whatever was selected, so selecting a `SELECT` to run it could also
+  execute a `DELETE` written below it. The button reads **Run selection** while text is selected.
+
 ## [1.2.1] - 2026-11-02
 
 ### Fixed

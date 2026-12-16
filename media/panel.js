@@ -129,7 +129,13 @@
   function tryRun() {
     if (!(/** @type {HTMLButtonElement} */ ($('run')).disabled)) run();
   }
-  const run = () => vscode.postMessage({ type: 'run', ...conn(), query: cm.getValue() });
+  // With text selected, only that text runs, as in SSMS. A selection holding nothing but whitespace
+  // is sent as it is and refused as an empty query: it must never fall back to the whole editor.
+  const run = () =>
+    vscode.postMessage({ type: 'run', ...conn(), query: cm.somethingSelected() ? cm.getSelection() : cm.getValue() });
+  cm.on('cursorActivity', () => {
+    $('runLabel').textContent = cm.somethingSelected() ? 'Run selection' : 'Run';
+  });
   $('run').addEventListener('click', run);
   $('cancel').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
   $('refreshConnections').addEventListener('click', () => vscode.postMessage({ type: 'refreshConnections' }));
