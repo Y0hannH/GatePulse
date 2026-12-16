@@ -50,6 +50,13 @@
   const saved = vscode.getState() || {};
   if (saved.connectionGuid) inputs.connectionGuid.value = saved.connectionGuid;
   if (saved.databaseName) inputs.databaseName.value = saved.databaseName;
+  // The tenant this tab queries. The extension owns it; this is the copy the tab displays, and it
+  // is sent with every Run so that a query can never leave for a tenant other than the one shown.
+  let tenantAlias = typeof saved.tenantAlias === 'string' ? saved.tenantAlias : '';
+  let tenants = [];
+  let initialized = false;
+  /** Height the user gave the editor with the splitter, in px; 0 = the stylesheet's default. */
+  let editorHeight = Number(saved.editorHeight) || 0;
 
   // eslint-disable-next-line no-undef
   const cm = CodeMirror($('queryEditor'), {
@@ -72,9 +79,8 @@
     },
     hintOptions: { hint: gatepulseHint, completeSingle: false },
   });
-  // The editor box is CSS-resizable (see .query-editor .CodeMirror { resize: vertical }); CodeMirror
-  // doesn't notice a manual CSS resize on its own, so it needs a nudge to re-measure lines/gutter.
-  new ResizeObserver(() => cm.refresh()).observe(cm.getWrapperElement());
+  // CodeMirror doesn't notice on its own that its box changed size (splitter, window resize).
+  new ResizeObserver(() => cm.refresh()).observe($('queryEditor'));
   // Auto-popup right after "." — Ctrl+Space above stays for anywhere-anytime completion. Checks the
   // actual character left of the cursor rather than change.text[0]: more robust than assuming the
   // change is exactly one typed character (IME, autoclose-pairs, etc. can shape it differently).
@@ -99,6 +105,8 @@
   };
   const persist = () => {
     vscode.setState({
+      tenantAlias,
+      editorHeight,
       connectionGuid: inputs.connectionGuid.value,
       databaseName: inputs.databaseName.value,
       query: cm.getValue(),
@@ -112,18 +120,6 @@
   let timer = 0;
   let startedAt = 0;
 
-  // Tracks which tenant the fields currently reflect, so a real tenant switch (dropdown, tree, "+
-  // Tenant") can force-refresh connectionGuid/databaseName from the new tenant's own defaults —
-  // leaving the previous tenant's connection in place used to silently send queries to the wrong
-  // workspace. `tenantInitialized` distinguishes that from the panel's very first 'init', where
-  // whatever vscode.getState() already restored should win instead.
-  let currentTenantAlias = null;
-  let tenantInitialized = false;
-  // Set when a history entry belonging to a different tenant is loaded/run: switching tenant first
-  // (posted below) triggers a fresh 'init', which then applies this entry's own values instead of
-  // the new tenant's stored defaults.
-  let pendingHistoryAction = null;
-
   // ---------------------------------------------------------------- actions
   const conn = () => ({ connectionGuid: inputs.connectionGuid.value, databaseName: inputs.databaseName.value });
   function tryRun() {
@@ -132,9 +128,16 @@
   // With text selected, only that text runs, as in SSMS. A selection holding nothing but whitespace
   // is sent as it is and refused as an empty query: it must never fall back to the whole editor.
   const run = () =>
-    vscode.postMessage({ type: 'run', ...conn(), query: cm.somethingSelected() ? cm.getSelection() : cm.getValue() });
+    vscode.postMessage({ type: 'run', tenantAlias, ...conn(), query: cm.somethingSelected() ? cm.getSelection() : cm.getValue() });
   cm.on('cursorActivity', () => {
-    $('runLabel').textContent = cm.somethingSelected() ? 'Run selection' : 'Run';
+    const selected = cm.somethingSelected();
+    $('runLabel').textContent = selected ? 'Run selection' : 'Run';
+    const hint = $('selectionHint');
+    hint.classList.toggle('hidden', !selected);
+    if (selected) {
+      const lines = cm.getSelection().replace(/\r?\n$/, '').split('\n').length;
+      hint.textContent = `${lines} ${lines === 1 ? 'line' : 'lines'} selected. Only the selection will run.`;
+    }
   });
   $('run').addEventListener('click', run);
   $('cancel').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
@@ -152,10 +155,88 @@
   });
   $('newTab').addEventListener('click', () => vscode.postMessage({ type: 'newTab', ...conn() }));
   $('openGuide').addEventListener('click', () => vscode.postMessage({ type: 'openGuide' }));
-  $('showLogs').addEventListener('click', (e) => (e.preventDefault(), vscode.postMessage({ type: 'showLogs' })));
-  $('openSettings').addEventListener('click', (e) => (e.preventDefault(), vscode.postMessage({ type: 'openSettings' })));
-  tenantSelect.addEventListener('change', () => vscode.postMessage({ type: 'switchTenant', alias: tenantSelect.value }));
+  $('showLogs').addEventListener('click', () => vscode.postMessage({ type: 'showLogs' }));
+  $('openSettings').addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
+  tenantSelect.addEventListener('change', () => {
+    vscode.postMessage({ type: 'setTenant', alias: tenantSelect.value });
+    // The extension answers with a 'target' if the tab moves. Until then, keep showing where we are.
+    tenantSelect.value = tenantAlias;
+  });
   $('addTenant').addEventListener('click', () => vscode.postMessage({ type: 'addTenant' }));
+  $('emptyAddTenant').addEventListener('click', () => vscode.postMessage({ type: 'addTenant' }));
+  $('envBadge').addEventListener('click', () => vscode.postMessage({ type: 'setEnvironment' }));
+
+  // ---------------------------------------------------------------- "more" menu
+  function setMenuOpen(open) {
+    $('moreMenu').classList.toggle('hidden', !open);
+    $('more').setAttribute('aria-expanded', String(open));
+  }
+  $('more').addEventListener('click', () => {
+    const open = $('moreMenu').classList.contains('hidden');
+    setMenuOpen(open);
+    if (open) /** @type {HTMLElement | null} */ ($('moreMenu').querySelector('button:not(:disabled)'))?.focus();
+  });
+  $('moreMenu').addEventListener('click', () => setMenuOpen(false));
+  document.addEventListener('pointerdown', (e) => {
+    if (!(/** @type {Element} */ (e.target).closest('.more'))) setMenuOpen(false);
+  });
+  window.addEventListener('blur', () => setMenuOpen(false));
+  $('moreMenu').addEventListener('keydown', (e) => {
+    const items = /** @type {HTMLElement[]} */ ([...$('moreMenu').querySelectorAll('button:not(:disabled)')]);
+    const i = items.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+    if (e.key === 'Escape') {
+      setMenuOpen(false);
+      $('more').focus();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
+    }
+  });
+
+  // ---------------------------------------------------------------- splitter
+  function setEditorHeight(px) {
+    const box = $('queryEditor');
+    editorHeight = px ? Math.round(Math.max(72, px)) : 0;
+    // Set through the CSSOM: the webview's CSP refuses style attributes.
+    box.style.height = editorHeight ? `${editorHeight}px` : '';
+    persist();
+  }
+  if (editorHeight) $('queryEditor').style.height = `${editorHeight}px`;
+  {
+    const splitter = $('splitter');
+    let startY = 0;
+    let startHeight = 0;
+    splitter.addEventListener('pointerdown', (e) => {
+      startY = e.clientY;
+      startHeight = $('queryEditor').offsetHeight;
+      splitter.setPointerCapture(e.pointerId);
+      splitter.classList.add('dragging');
+    });
+    splitter.addEventListener('pointermove', (e) => {
+      if (splitter.classList.contains('dragging')) setEditorHeight(startHeight + e.clientY - startY);
+    });
+    const stop = () => splitter.classList.remove('dragging');
+    splitter.addEventListener('pointerup', stop);
+    splitter.addEventListener('pointercancel', stop);
+    splitter.addEventListener('dblclick', () => setEditorHeight(0));
+    splitter.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      setEditorHeight($('queryEditor').offsetHeight + (e.key === 'ArrowDown' ? 24 : -24));
+    });
+  }
+
+  // ---------------------------------------------------------------- results / history tabs
+  function showTab(name) {
+    const history = name === 'history';
+    $('resultsView').classList.toggle('hidden', history);
+    $('historyView').classList.toggle('hidden', !history);
+    $('tabResults').setAttribute('aria-selected', String(!history));
+    $('tabHistory').setAttribute('aria-selected', String(history));
+    syncResultChrome();
+  }
+  $('tabResults').addEventListener('click', () => showTab('results'));
+  $('tabHistory').addEventListener('click', () => showTab('history'));
 
   // ---------------------------------------------------------------- database picker
   // Fired on blur/commit (not every keystroke) so a half-typed GUID never triggers a run.
@@ -243,7 +324,7 @@
   }
 
   function setDatabasesLoading(loading) {
-    $('refreshDatabases').classList.toggle('spinning', loading);
+    $('databasesLoading').classList.toggle('hidden', !loading);
     /** @type {HTMLButtonElement} */ ($('refreshDatabases')).disabled = loading;
   }
 
@@ -411,57 +492,49 @@
     const m = event.data;
     switch (m.type) {
       case 'init': {
-        const isSwitch = tenantInitialized && m.activeTenantAlias !== currentTenantAlias;
-        if (isSwitch) {
-          // A real tenant switch: this tenant's own connection/database replace whatever was left
-          // typed for the previous one — otherwise a stale connectionGuid gets run through the new
-          // tenant's pipeline without any indication anything changed.
+        if (m.tenantAlias !== tenantAlias) {
+          // What was restored belongs to another tenant, or to none: start from this one's defaults.
+          resetForTenant(m.tenantAlias);
           inputs.connectionGuid.value = m.defaults.connectionGuid || '';
           inputs.databaseName.value = m.defaults.databaseName || '';
-        } else {
-          // First load: keep whatever vscode.getState() already restored for this tenant, falling
-          // back to its stored defaults only if nothing was persisted.
-          if (!inputs.connectionGuid.value) inputs.connectionGuid.value = m.defaults.connectionGuid || '';
+          persist();
+        } else if (!inputs.connectionGuid.value) {
+          // Same tenant: a connection the user picked is never replaced. An empty one is filled in.
+          inputs.connectionGuid.value = m.defaults.connectionGuid || '';
           if (!inputs.databaseName.value) inputs.databaseName.value = m.defaults.databaseName || '';
         }
-        tenantInitialized = true;
-        currentTenantAlias = m.activeTenantAlias;
-        if (isSwitch) {
-          manualMode = false;
-          databaseManual = false;
-        }
+        initialized = true;
         syncConnectionUI();
-
-        renderTenants(m.tenants, m.activeTenantAlias);
+        renderTenants(m.tenants);
         const problems = m.configProblems.filter((p) => !p.startsWith('No tenant configured'));
         const banner = $('configProblems');
         banner.classList.toggle('hidden', problems.length === 0);
         banner.textContent = problems.length ? `Incomplete configuration: ${problems.join(' • ')}` : '';
         renderHistory(m.history || []);
-
-        if (pendingHistoryAction) {
-          // Resuming a history entry that belonged to a different tenant: its own connection/
-          // database/query replace whatever was just applied above, tenant-switch or not.
-          const { entry, execute } = pendingHistoryAction;
-          pendingHistoryAction = null;
-          const matched = m.activeTenantAlias === entry.tenantAlias;
-          inputs.connectionGuid.value = entry.connectionGuid;
-          inputs.databaseName.value = entry.databaseName;
-          cm.setValue(entry.query);
-          persist();
-          syncConnectionUI();
-          requestDatabases(false);
-          warmTables();
-          // Only auto-run if the switch actually landed on the entry's tenant (e.g. not deleted
-          // since) — loading without running is always safe, running against the wrong tenant isn't.
-          if (execute && matched) run();
-        } else {
-          if (isSwitch) persist();
-          requestDatabases(false); // uses the panel-side cache if this connection was already resolved this session
-          warmTables();
-        }
+        syncResultChrome();
+        requestDatabases(false); // uses the extension-side cache if this connection was already resolved
+        warmTables();
         break;
       }
+      case 'target': {
+        // Another target for this tab: its tenant menu, a history entry, or a query opened into it.
+        if (m.tenantAlias !== tenantAlias) resetForTenant(m.tenantAlias);
+        manualMode = false;
+        databaseManual = false;
+        inputs.connectionGuid.value = m.connectionGuid;
+        inputs.databaseName.value = m.databaseName;
+        if (typeof m.query === 'string') cm.setValue(m.query);
+        persist();
+        renderTenants(tenants);
+        syncConnectionUI();
+        requestDatabases(false);
+        warmTables();
+        if (m.run) run();
+        break;
+      }
+      case 'refineQuery':
+        if (cm.getValue() === m.expected) cm.setValue(m.query);
+        break;
       case 'invalidateSchema':
         tablesForSchema = null;
         columnsBySchema.clear();
@@ -473,24 +546,18 @@
         onConnectionChanged();
         break;
       case 'connections':
+        if (m.tenantAlias !== tenantAlias) break; // listed for a tenant this tab has left
         connections = m.items;
-        renderTenants(m.tenants, m.activeTenantAlias);
+        renderTenants(m.tenants);
         syncConnectionUI();
-        break;
-      case 'prefillQuery':
-        inputs.connectionGuid.value = m.connectionGuid;
-        inputs.databaseName.value = m.databaseName;
-        cm.setValue(m.query);
-        persist();
-        syncConnectionUI();
-        requestDatabases(false);
-        warmTables();
         break;
       case 'databasesLoading':
-        if (m.connectionGuid === inputs.connectionGuid.value.trim()) setDatabasesLoading(true);
+        if (m.tenantAlias === tenantAlias && m.connectionGuid === inputs.connectionGuid.value.trim())
+          setDatabasesLoading(true);
         break;
       case 'databases':
-        if (m.connectionGuid !== inputs.connectionGuid.value.trim()) break; // stale: field changed meanwhile
+        // stale: the tab changed tenant or connection meanwhile
+        if (m.tenantAlias !== tenantAlias || m.connectionGuid !== inputs.connectionGuid.value.trim()) break;
         setDatabasesLoading(false);
         renderDatabaseOptions(m.connectionGuid, m.names, !!m.error);
         $('databaseHint').classList.toggle('hidden', !m.error);
@@ -526,10 +593,15 @@
       case 'busy':
         setBusy(true);
         break;
+      case 'progress':
+        onProgress(m.event);
+        break;
       case 'report':
         renderReport(m.report);
         break;
       case 'error':
+        // A run that failed replaces what was on screen. A refusal before the run started does not.
+        if (busy) clearResults();
         renderError(m.error);
         break;
       case 'idle':
@@ -540,136 +612,336 @@
   vscode.postMessage({ type: 'ready' });
 
   // ---------------------------------------------------------------- tenants
-  function renderTenants(tenants, activeAlias) {
-    tenantSelect.disabled = tenants.length === 0;
-    if (tenants.length === 0) {
+  /** What belongs to the tenant being left — its lists, and the results on screen — goes with it. */
+  function resetForTenant(alias) {
+    tenantAlias = alias;
+    connections = [];
+    manualMode = false;
+    databaseManual = false;
+    databaseNames = [];
+    databasesGuid = '';
+    databasesFailed = false;
+    setDatabasesLoading(false);
+    if (initialized) clearResults();
+  }
+
+  function clearResults() {
+    hideError();
+    $('alertBanner').classList.add('hidden');
+    $('alertBanner').replaceChildren();
+    $('result').replaceChildren();
+    tables = [];
+    /** @type {HTMLInputElement} */ ($('rowFilter')).value = '';
+    syncResultChrome();
+  }
+
+  function renderTenants(list) {
+    tenants = list;
+    const current = tenants.find((t) => t.alias === tenantAlias);
+    tenantSelect.disabled = tenants.length === 0 || busy;
+    if (tenants.length === 0 && !tenantAlias) {
       tenantSelect.replaceChildren(el('option', {}, 'No tenant configured'));
-      return;
+    } else {
+      const options = tenants.map((t) => el('option', { value: t.alias }, t.alias));
+      if (!current) {
+        options.unshift(el('option', { value: tenantAlias, disabled: true }, tenantAlias ? `${tenantAlias} (no longer configured)` : 'Select a tenant…'));
+      }
+      tenantSelect.replaceChildren(...options);
+      tenantSelect.value = tenantAlias;
     }
-    // "Alias · connection name": the tenant's default connection, so it's clear where you are.
-    tenantSelect.replaceChildren(
-      ...tenants.map((t) => el('option', { value: t.alias }, t.connectionName ? `${t.alias} · ${t.connectionName}` : t.alias)),
-    );
-    tenantSelect.value = tenants.some((t) => t.alias === activeAlias) ? activeAlias : tenants[0].alias;
+    const badge = $('envBadge');
+    badge.classList.toggle('hidden', !current);
+    badge.classList.toggle('unset', !!current && !current.environment);
+    badge.classList.toggle('production', !!current && current.production);
+    badge.replaceChildren(el('span', { className: 'env-text' }, current ? current.environment || 'Set environment' : ''));
+    document.body.classList.toggle('production', !!current && current.production);
+
+    const none = tenants.length === 0;
+    $('emptyAddTenant').classList.toggle('hidden', !none);
+    $('emptyHint').classList.toggle('hidden', none);
+    $('emptyTitle').textContent = none ? 'Add a tenant to start querying.' : 'Your query results will appear here.';
+    renderHistory(); // entries show the environment their tenant has now
   }
 
   // ---------------------------------------------------------------- history
-  /** Clicking a row loads it into the editor for review — it does NOT run it. The inline ▶ button
-   *  is the one-click "load and run" shortcut, for when you do trust it as-is. */
+  let historyEntries = [];
+  const historySearch = /** @type {HTMLInputElement} */ ($('historySearch'));
+  historySearch.addEventListener('input', () => renderHistory());
+
+  function dayLabel(date) {
+    const startOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const days = Math.round((startOf(new Date()) - startOf(date)) / 86400000);
+    if (days === 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    return date.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+  }
+
+  /** Clicking a row loads it into the editor for review — it does NOT run it. The ▶ button is the
+   *  "load and run" shortcut, for when you do trust it as-is. */
   function renderHistory(entries) {
-    const section = $('history');
-    section.classList.toggle('hidden', entries.length === 0);
-    $('historyList').replaceChildren(
-      ...entries.map((h) => {
-        const applyEntry = () => {
-          inputs.connectionGuid.value = h.connectionGuid;
-          inputs.databaseName.value = h.databaseName;
-          cm.setValue(h.query);
-          persist();
-          syncConnectionUI();
-          requestDatabases(false);
-          warmTables();
-        };
-        // A history entry belongs to whichever tenant was active when it ran — loading its
-        // connectionGuid/databaseName as-is while a *different* tenant is active would query the
-        // right-looking connection through the wrong tenant's pipeline/workspace/credentials.
-        // Switch first when needed; 'init' picks pendingHistoryAction back up once the switch lands.
-        const load = (execute) => {
-          if (h.tenantAlias && h.tenantAlias !== currentTenantAlias) {
-            pendingHistoryAction = { entry: h, execute };
-            vscode.postMessage({ type: 'switchTenant', alias: h.tenantAlias });
-            return;
-          }
-          applyEntry();
-          if (execute) run();
-        };
-        return el(
-          'li',
-          { className: 'history-item', onclick: () => load(false), title: 'Load into the editor without running' },
-          el(
-            'div',
-            { className: 'history-text' },
-            el('span', { className: h.succeeded ? '' : 'failed-marker' }, h.succeeded ? '✓' : '✗'),
-            ' ',
-            el('code', {}, h.query.length > 80 ? `${h.query.slice(0, 80)}…` : h.query),
-            el(
-              'span',
-              { className: 'meta' },
-              `${h.tenantAlias} — ${new Date(h.timestamp).toLocaleString()}`,
-            ),
-          ),
-          el(
-            'button',
-            {
-              className: 'icon-btn secondary history-run',
-              title: 'Load and run',
-              onclick: (e) => {
-                e.stopPropagation();
-                load(true);
-              },
-            },
-            icon('play'),
-          ),
-        );
-      }),
+    if (entries) historyEntries = entries;
+    const terms = historySearch.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = historyEntries.filter((h) => {
+      const haystack = `${h.query} ${h.tenantAlias} ${h.databaseName}`.toLowerCase();
+      return terms.every((t) => haystack.includes(t));
+    });
+    const nodes = [];
+    let day = '';
+    let list = null;
+    for (const h of shown) {
+      const date = new Date(h.timestamp);
+      const label = dayLabel(date);
+      if (!list || label !== day) {
+        day = label;
+        list = el('ul', { className: 'history-list' });
+        nodes.push(el('div', { className: 'history-day' }, label), list);
+      }
+      list.append(historyItem(h, date));
+    }
+    if (!nodes.length) {
+      nodes.push(el('div', { className: 'history-none' }, historyEntries.length ? 'No query matches this search.' : 'Queries you run will be listed here.'));
+    }
+    $('historyList').replaceChildren(...nodes);
+  }
+
+  function historyItem(h, date) {
+    // Loading goes through the extension: an entry belongs to the tenant it ran on, and putting
+    // its connection into a tab on another tenant would send it through the wrong workspace.
+    const load = (execute) => {
+      if (busy) return;
+      vscode.postMessage({ type: 'loadHistory', entry: h, run: execute });
+      showTab('results');
+    };
+    const tenant = tenants.find((t) => t.alias === h.tenantAlias);
+    const where = [h.tenantAlias, h.databaseName].filter(Boolean).join(' › ');
+    const item = el(
+      'li',
+      { className: 'history-item', tabIndex: 0, onclick: () => load(false), title: `${h.query.slice(0, 600)}\n\nClick to load into the editor without running` },
+      icon(h.succeeded ? 'pass' : 'error'),
+      el('span', { className: 'history-query' }, h.query.replace(/\s+/g, ' ').trim().slice(0, 300)),
+      tenant && tenant.environment
+        ? el('span', { className: tenant.production ? 'history-env production' : 'history-env' }, tenant.environment)
+        : '',
+      el('span', { className: 'history-where', title: where }, where),
+      el('span', { className: 'history-time' }, date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })),
+      el(
+        'button',
+        {
+          className: 'history-run',
+          title: 'Load and run',
+          ariaLabel: 'Load and run',
+          onclick: (e) => {
+            e.stopPropagation();
+            load(true);
+          },
+        },
+        icon('play'),
+      ),
     );
+    item.addEventListener('keydown', (e) => {
+      if (e.target === item && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        load(false);
+      }
+    });
+    return item;
   }
 
   // ---------------------------------------------------------------- status
-  // Only a live "Running…" indicator while a query is in flight — no timings or run details are
-  // kept once it finishes (explicit request: no query-log block in the results).
-  function setBusy(busy) {
-    document.querySelectorAll('header button, .card-toolbar button, .context-bar button, .context-bar select')
-      .forEach((b) => (b.disabled = b.id === 'cancel' ? !busy : busy));
-    $('status').classList.toggle('hidden', !busy);
-    if (busy) {
-      for (const id of ['error', 'alertBanner']) $(id).classList.add('hidden');
-      $('result').replaceChildren();
+  // While a query is in flight: the steps it goes through and a live seconds counter. Nothing about
+  // timings is kept once it finishes (explicit request: no query-log block in the results).
+  let busy = false;
+
+  function setBusy(on) {
+    busy = on;
+    document.querySelectorAll('.toolbar button, .toolbar select, .toolbar input')
+      .forEach((b) => (/** @type {HTMLButtonElement} */ (b).disabled = b.id === 'cancel' ? !on : on));
+    if (!on) tenantSelect.disabled = tenants.length === 0;
+    $('run').classList.toggle('hidden', on);
+    $('cancel').classList.toggle('hidden', !on);
+    $('status').classList.toggle('hidden', !on);
+    $('paneBody').classList.toggle('running', on);
+    window.clearInterval(timer);
+    if (on) {
+      setMenuOpen(false);
+      hideError();
+      $('alertBanner').classList.add('hidden');
+      showTab('results');
+      $('statusText').textContent = 'Preparing…';
+      setStep(-1);
+      $('runningNote').classList.toggle('hidden', tables.length === 0);
       startedAt = performance.now();
       tick();
       timer = window.setInterval(tick, 200);
-    } else {
-      window.clearInterval(timer);
     }
+    syncResultChrome();
   }
 
   function tick() {
     $('elapsed').textContent = `${Math.floor((performance.now() - startedAt) / 1000)} s`;
   }
 
+  function setStep(active) {
+    [...$('steps').children].forEach((li, i) => {
+      const state = i < active ? 'done' : i === active ? 'active' : 'todo';
+      li.className = state;
+      li.querySelector('.codicon')?.remove();
+      const glyph = icon(state === 'done' ? 'pass-filled' : state === 'active' ? 'loading' : 'circle-outline');
+      if (state === 'active') glyph.classList.add('codicon-modifier-spin');
+      li.prepend(glyph);
+    });
+  }
+
+  /** The runner's phases, mapped to the five steps shown. A retry goes through them again. */
+  function onProgress(event) {
+    if (!busy) return;
+    const step = { auth: 0, triggering: 1, fetchingResult: 4 }[event.phase] ?? (event.phase === 'waiting' ? (event.jobStatus === 'InProgress' ? 3 : 2) : undefined);
+    if (step === undefined) return;
+    const database = inputs.databaseName.value.trim();
+    $('statusText').textContent = database ? `Running on ${database}` : 'Running…';
+    setStep(step);
+  }
+
   // ---------------------------------------------------------------- rendering
+  /** The tables on screen, one per query activity that returned columns. */
+  let tables = [];
+  const rowFilter = /** @type {HTMLInputElement} */ ($('rowFilter'));
+  let filterTimer = 0;
+  rowFilter.addEventListener('input', () => {
+    window.clearTimeout(filterTimer);
+    filterTimer = window.setTimeout(() => {
+      tables.forEach((t) => t.render());
+      syncResultChrome();
+    }, 120);
+  });
+  $('copyRows').addEventListener('click', () => tables[0] && copyTable(tables[0], $('copyLabel')));
+  $('exportCsv').addEventListener('click', () => tables[0] && exportTable(tables[0]));
+
+  function exportTable(t) {
+    vscode.postMessage({ type: 'exportCsv', activityName: t.activityName, columns: t.columns, rows: t.getVisibleRows() });
+  }
+
+  function copyTable(t, label) {
+    // Tab-separated, so it pastes into a spreadsheet as cells. Text that a spreadsheet would read
+    // as a formula gets the same leading quote as in the CSV export; numbers are left alone.
+    const field = (v) => {
+      const s = cellText(v).replace(/[\t\r\n]+/g, ' ');
+      return typeof v === 'string' && /^[=+\-@]/.test(s) && Number.isNaN(Number(s)) ? `'${s}` : s;
+    };
+    const lines = [t.columns.map(field).join('\t'), ...t.getVisibleRows().map((row) => t.columns.map((c) => field(row[c])).join('\t'))];
+    const restore = label.textContent;
+    const done = (text) => {
+      label.textContent = text;
+      window.setTimeout(() => (label.textContent = restore), 1500);
+    };
+    navigator.clipboard.writeText(lines.join('\n')).then(() => done('Copied'), () => done('Copy failed'));
+  }
+
+  const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+
+  /** Row count badge, filter/copy/export tools, empty state and footer, from what is on screen. */
+  function syncResultChrome() {
+    const resultsShown = !$('resultsView').classList.contains('hidden');
+    const hasError = !$('error').classList.contains('hidden');
+    let visible = 0;
+    let total = 0;
+    for (const t of tables) {
+      visible += t.getVisibleRows().length;
+      total += t.total;
+    }
+    $('rowBadge').classList.toggle('hidden', tables.length === 0);
+    $('rowBadge').textContent = total.toLocaleString();
+    $('resultTools').classList.toggle('hidden', !resultsShown || tables.length === 0 || busy);
+    // With several result sets, each one carries its own Copy and Export.
+    $('copyRows').classList.toggle('hidden', tables.length > 1);
+    $('exportCsv').classList.toggle('hidden', tables.length > 1);
+    $('emptyState').classList.toggle('hidden', busy || hasError || $('result').childElementCount > 0);
+    let footer = '';
+    if (tables.length === 1) {
+      const rows = visible === total ? plural(total, 'row') : `${visible.toLocaleString()} of ${plural(total, 'row')}`;
+      footer = `${rows} · ${plural(tables[0].columns.length, 'column')}`;
+    } else if (tables.length > 1) {
+      footer = `${plural(tables.length, 'result')} · ${visible === total ? plural(total, 'row') : `${visible.toLocaleString()} of ${plural(total, 'row')}`}`;
+    } else if (hasError) {
+      footer = 'The query did not return a result';
+    }
+    $('footer').textContent = footer && busy ? `Previous result: ${footer}` : footer;
+    $('footer').classList.toggle('hidden', !resultsShown || !footer || (busy && tables.length === 0));
+  }
+
+  function hideError() {
+    $('error').classList.add('hidden');
+    $('error').replaceChildren();
+  }
+
+  /** SQL Server's own sentence, dug out of the data-movement error Fabric wraps it in. */
+  function sqlServerMessage(message) {
+    const m = /SqlException,Message=([\s\S]+?),Source=/.exec(message) || /following error: '([\s\S]+?)'\.?',Source=/.exec(message);
+    if (!m) return null;
+    const number = /SqlErrorNumber=(\d+)/.exec(message);
+    return { text: m[1].trim(), number: number ? number[1] : null };
+  }
+
   function renderError(error) {
     const [title, hint] = ERROR_TITLES[error.kind] || ERROR_TITLES.unexpected;
-    const box = $('error');
-    box.classList.remove('hidden');
-    box.replaceChildren(
-      el('div', { className: 'error-title' }, el('span', { className: `badge kind-${error.kind}` }, error.kind), ` ${title}`),
-      el('div', { className: 'error-message' }, error.message),
-      hint ? el('div', { className: 'hint' }, hint) : '',
+    const sql = sqlServerMessage(error.message);
+    const ids = [
+      error.errorCode && `errorCode: ${error.errorCode}`,
+      error.httpStatus && `HTTP ${error.httpStatus}`,
+      error.jobInstanceId && `job: ${error.jobInstanceId}`,
+      error.requestId && `requestId: ${error.requestId}`,
+    ].filter(Boolean);
+    const raw = [error.message, ...ids].join('\n');
+    const copyLabel = el('span', {}, 'Copy error');
+    const body = el(
+      'div',
+      { className: 'error-body' },
+      el('div', { className: 'error-title' }, sql ? sql.text : title),
+      sql
+        ? el('div', { className: 'error-sub' }, sql.number ? `SQL Server error ${sql.number}. ${hint}` : hint)
+        : el('div', { className: 'error-message' }, error.message),
+      !sql && hint ? el('div', { className: 'error-sub' }, hint) : '',
       el(
         'div',
-        { className: 'meta' },
-        [
-          error.errorCode && `errorCode: ${error.errorCode}`,
-          error.httpStatus && `HTTP ${error.httpStatus}`,
-          error.jobInstanceId && `job: ${error.jobInstanceId}`,
-          error.requestId && `requestId: ${error.requestId}`,
-        ]
-          .filter(Boolean)
-          .join(' · '),
+        { className: 'error-actions' },
+        el(
+          'button',
+          {
+            onclick: () => {
+              const done = (text) => {
+                copyLabel.textContent = text;
+                window.setTimeout(() => (copyLabel.textContent = 'Copy error'), 1500);
+              };
+              navigator.clipboard.writeText(raw).then(() => done('Copied'), () => done('Copy failed'));
+            },
+          },
+          icon('copy'),
+          copyLabel,
+        ),
+        el('button', { onclick: () => vscode.postMessage({ type: 'showLogs' }) }, icon('output'), 'Show logs'),
       ),
+      sql || ids.length
+        ? el('details', {}, el('summary', {}, 'Raw message from Fabric'), el('div', { className: 'error-raw' }, raw))
+        : '',
     );
+    const box = $('error');
+    box.classList.remove('hidden');
+    box.replaceChildren(icon('error'), body);
+    showTab('results');
   }
 
   /** One run per report since V1 (runQuery.ts). Just the outcome: alerts, error or result tables. */
   function renderReport(report) {
     const r = report.runs[0];
+    clearResults();
     renderAlertBanner(r.checks);
+    const several = r.activities.length > 1;
+    $('result').replaceChildren(...r.activities.map((a) => resultBlock(a, several, several || !r.error)));
     if (!r.succeeded && r.error) renderError(r.error);
-    $('result').replaceChildren(...r.activities.map((a) => resultTable(a, r.activities.length > 1)));
+    syncResultChrome();
   }
 
-  /** Surfaces only the checks a daily user needs to see; everything else lives in Diagnostics. */
+  /** Surfaces only the checks a daily user needs to see; everything else lives in the logs. */
   function renderAlertBanner(checks) {
     const relevant = checks.filter((c) => ALERT_MESSAGES[c.name] && (c.status === 'WARN' || c.status === 'FAIL'));
     const banner = $('alertBanner');
@@ -683,102 +955,76 @@
     );
   }
 
-  /** One block per query activity (Lookup / Script): header + export button, error if any, then its
-   *  sortable/filterable table. */
-  function resultTable(activity, showName) {
-    const ok = activity.succeeded;
-    const built = activity.columns.length ? buildDataTable(activity.columns, activity.rows) : null;
-    const total = activity.rowsTruncatedInReport || activity.rows.length;
-
-    const header = el(
-      'div',
-      { className: 'activity-title' },
-      ok ? icon('pass-filled') : icon('error'),
-      showName ? el('span', { className: 'activity-name' }, activity.activityName) : '',
-      built ? built.countEl : el('span', { className: 'meta' }, `${total} row(s)`),
-      el('span', { className: 'meta' }, `· ${activity.columns.length} column(s)`),
-      el('span', { className: 'spacer' }),
-      built
-        ? el(
-            'button',
-            {
-              className: 'secondary export',
-              title: 'Export the rows currently shown (filter/sort applied)',
-              onclick: () =>
-                vscode.postMessage({
-                  type: 'exportCsv',
-                  activityName: activity.activityName,
-                  columns: activity.columns,
-                  rows: built.getVisibleRows(),
-                }),
-            },
-            icon('save'),
-            ' Export CSV',
-          )
-        : '',
-    );
-    const block = el('div', { className: 'activity card' }, header);
-    if (!ok && activity.error) {
+  /** One query activity (Lookup / Script): its error if any, then its sortable table. A name and its
+   *  own Copy / Export appear only when the pipeline returned several. */
+  function resultBlock(activity, several, ownError) {
+    const block = el('div', { className: 'activity' });
+    const table = activity.columns.length ? buildDataTable(activity) : null;
+    if (table) tables.push(table);
+    if (several) {
+      const copyLabel = el('span', {}, 'Copy');
+      block.append(
+        el(
+          'div',
+          { className: 'activity-title' },
+          activity.succeeded ? icon('pass-filled') : icon('error'),
+          el('span', { className: 'activity-name' }, activity.activityName),
+          table ? el('button', { onclick: () => copyTable(table, copyLabel) }, icon('copy'), copyLabel) : '',
+          table ? el('button', { onclick: () => exportTable(table) }, icon('desktop-download'), 'Export CSV') : '',
+        ),
+      );
+    }
+    if (ownError && !activity.succeeded && activity.error) {
       const [title] = ERROR_TITLES[activity.errorKind] || ERROR_TITLES.unexpected;
       block.append(el('div', { className: 'error-message' }, `${title}: ${activity.error.message}`));
     }
-    if (built) block.append(built.wrap);
+    if (table) block.append(table.node);
+    else if (activity.succeeded) block.append(el('div', { className: 'empty-state' }, el('p', {}, 'The query ran and returned no rows.')));
     return block;
   }
 
   /**
-   * A `<table>` with clickable sortable headers (none → asc → desc → none, one column at a time)
-   * and a per-column text filter row right under the header — both live-updated client-side, no
-   * round trip to the extension (rows are already in the webview). `countEl` reflects the current
-   * visible/total count live; `getVisibleRows()` returns exactly what's on screen right now, so
-   * "Exporter CSV" exports what the user actually filtered/sorted down to.
+   * A table with row numbers and sortable headers (none → asc → desc → none, one column at a time),
+   * filtered by the single "Filter rows" box: a row stays if every word typed appears in one of its
+   * cells. All client-side. `getVisibleRows()` is exactly what's on screen, so Copy and Export CSV
+   * give what the user filtered and sorted down to.
    */
-  function buildDataTable(columns, allRows) {
-    const state = { sortCol: null, sortDir: 1, filters: Object.fromEntries(columns.map((c) => [c, ''])) };
-    let debounceTimer = 0;
-
-    const headerCells = [];
-    const headerRow = el('tr', {});
-    const filterRow = el('tr', { className: 'filter-row' });
-    const tbody = el('tbody', {});
-    const countEl = el('span', { className: 'meta row-count' });
+  function buildDataTable(activity) {
+    const columns = activity.columns;
+    const allRows = activity.rows;
+    const texts = new Map(allRows.map((row) => [row, columns.map((c) => cellText(row[c]).toLowerCase())]));
+    const numeric = columns.map((c) => {
+      const values = allRows.map((row) => row[c]).filter((v) => v !== null && v !== undefined);
+      return values.length > 0 && values.every((v) => typeof v === 'number');
+    });
+    const state = { sortCol: null, sortDir: 1 };
+    let visible = allRows;
 
     function compute() {
       let out = allRows;
-      const activeFilters = columns.filter((c) => state.filters[c]);
-      if (activeFilters.length) {
-        out = out.filter((row) => activeFilters.every((c) => cellText(row[c]).toLowerCase().includes(state.filters[c])));
-      }
-      if (state.sortCol) {
+      const terms = rowFilter.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (terms.length) out = out.filter((row) => terms.every((t) => texts.get(row).some((cellValue) => cellValue.includes(t))));
+      if (state.sortCol !== null) {
         const { sortCol, sortDir } = state;
         out = [...out].sort((a, b) => compareValues(a[sortCol], b[sortCol]) * sortDir);
       }
       return out;
     }
 
+    const tbody = el('tbody', {});
     function render() {
-      const visible = compute();
-      tbody.replaceChildren(...visible.map((row) => el('tr', {}, ...columns.map((c) => cell(row[c])))));
-      countEl.textContent =
-        visible.length === allRows.length ? `${allRows.length} row(s)` : `${visible.length} / ${allRows.length} row(s)`;
-    }
-
-    function updateSortIndicators() {
-      headerCells.forEach((th, i) => {
-        const arrow = /** @type {HTMLElement} */ (th.querySelector('.sort-arrow'));
-        arrow.textContent = state.sortCol === columns[i] ? (state.sortDir === 1 ? '▲' : '▼') : '';
-        th.classList.toggle('sorted', state.sortCol === columns[i]);
-      });
-    }
-
-    columns.forEach((c) => {
-      const th = el(
-        'th',
-        { className: 'sortable' },
-        el('span', { className: 'th-label' }, c),
-        el('span', { className: 'sort-arrow' }, ''),
+      visible = compute();
+      tbody.replaceChildren(
+        ...visible.map((row, i) =>
+          el('tr', {}, el('th', { scope: 'row', className: 'rownum' }, String(i + 1)), ...columns.map((c, j) => cell(row[c], numeric[j])), el('td', { className: 'filler' })),
+        ),
       );
-      th.addEventListener('click', () => {
+    }
+
+    const headerCells = columns.map((c, j) => {
+      const arrow = el('span', { className: 'sort-arrow' });
+      const th = el('th', { scope: 'col', tabIndex: 0, className: numeric[j] ? 'sortable num' : 'sortable' }, el('span', {}, c), arrow);
+      const sort = () => {
         if (state.sortCol !== c) {
           state.sortCol = c;
           state.sortDir = 1;
@@ -788,25 +1034,34 @@
           state.sortCol = null;
           state.sortDir = 1;
         }
-        updateSortIndicators();
+        headerCells.forEach((h, k) => {
+          const on = state.sortCol === columns[k];
+          h.classList.toggle('sorted', on);
+          /** @type {HTMLElement} */ (h.querySelector('.sort-arrow')).textContent = on ? (state.sortDir === 1 ? '▲' : '▼') : '';
+        });
         render();
+      };
+      th.addEventListener('click', sort);
+      th.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          sort();
+        }
       });
-      headerCells.push(th);
-      headerRow.append(th);
-
-      const filterInput = el('input', { type: 'text', placeholder: 'filter…', className: 'col-filter', spellcheck: false });
-      filterInput.addEventListener('input', () => {
-        state.filters[c] = filterInput.value.trim().toLowerCase();
-        window.clearTimeout(debounceTimer);
-        debounceTimer = window.setTimeout(render, 120);
-      });
-      filterRow.append(el('th', {}, filterInput));
+      return th;
     });
 
     render();
 
-    const table = el('table', {}, el('thead', {}, headerRow, filterRow), tbody);
-    return { wrap: el('div', { className: 'table-wrap' }, table), countEl, getVisibleRows: compute };
+    const head = el('tr', {}, el('th', { scope: 'col', className: 'rownum' }, '#'), ...headerCells, el('th', { className: 'filler' }));
+    return {
+      activityName: activity.activityName,
+      columns,
+      total: allRows.length,
+      node: el('table', { className: 'grid' }, el('thead', {}, head), tbody),
+      render,
+      getVisibleRows: () => visible,
+    };
   }
 
   /** Numeric-aware, null-last comparison so sorting numbers/dates-as-strings behaves sanely. */
@@ -824,9 +1079,9 @@
     return typeof v === 'object' ? JSON.stringify(v) : String(v);
   }
 
-  function cell(v) {
-    if (v === null || v === undefined) return el('td', { className: 'null' }, 'NULL');
-    return el('td', {}, cellText(v));
+  function cell(v, numeric) {
+    if (v === null || v === undefined) return el('td', { className: numeric ? 'null num' : 'null' }, 'NULL');
+    return el('td', numeric ? { className: 'num' } : {}, cellText(v));
   }
 
   function icon(name) {

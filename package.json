@@ -2,7 +2,7 @@
   "name": "gatepulse",
   "displayName": "GatePulse — SQL via Fabric Pipeline",
   "description": "Run ad hoc SQL from VS Code on any Microsoft Fabric-authorized connection — gateway (on-prem / IP-filtered) or cloud — through a generic Fabric pipeline, driven only by the Fabric REST API.",
-  "version": "1.2.2",
+  "version": "1.4.0",
   "publisher": "evolve-data",
   "icon": "resources/icon.png",
   "license": "MIT",
@@ -120,6 +120,10 @@
         "command": "gatepulse.addTenant",
         "title": "GatePulse: Add Tenant",
         "icon": "$(add)"
+      },
+      {
+        "command": "gatepulse.setTenantEnvironment",
+        "title": "GatePulse: Set Tenant Environment"
       },
       {
         "command": "gatepulse.pickConnection",
@@ -293,6 +297,11 @@
           "group": "1_actions"
         },
         {
+          "command": "gatepulse.setTenantEnvironment",
+          "when": "view == gatepulse.tenantsView && viewItem =~ /^tenant-/",
+          "group": "1_actions"
+        },
+        {
           "command": "gatepulse.addDatabase",
           "when": "view == gatepulse.tenantsView && viewItem =~ /^connection/",
           "group": "1_actions"
@@ -347,6 +356,10 @@
               "databaseName": {
                 "type": "string",
                 "description": "Optional: database name pre-filled in the panel."
+              },
+              "environment": {
+                "type": "string",
+                "description": "Optional: label shown as a badge next to the tenant, e.g. PROD, RECETTE, DEV. When it starts with \"prod\", GatePulse asks for confirmation before running a query that can modify data or schema."
               },
               "extraDatabases": {
                 "type": "array",
@@ -489,7 +502,7 @@
     "lint": "eslint .",
     "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.{ts,tsx}\" \"test/**/*.ts\" \"*.js\"",
     "format:check": "prettier --check --no-error-on-unmatched-pattern \"src/**/*.{ts,tsx}\" \"test/**/*.ts\" \"*.js\"",
-    "test": "tsx test/mock-selftest.ts && tsx test/provision-selftest.ts && tsx test/convert-selftest.ts && tsx test/routines-selftest.ts",
+    "test": "tsx test/mock-selftest.ts && tsx test/provision-selftest.ts && tsx test/convert-selftest.ts && tsx test/routines-selftest.ts && tsx test/guard-selftest.ts",
     "vsix": "vsce package --no-dependencies",
     "cli": "node dist/cli.js",
     "validate": "node dist/cli.js all"

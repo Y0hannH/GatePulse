@@ -11,6 +11,8 @@ import { runSingle } from '../core/runQuery';
 import type { ScenarioContext, ScenarioReport } from '../core/scenarios';
 import type { Session } from '../core/session';
 import { compactRun } from '../core/session';
+import { unknownTenant } from '../core/sessionPool';
+import { findWriteOperations, isProductionEnvironment } from '../core/sqlGuard';
 
 /**
  * Everything the panel needs from extension.ts, bundled instead of threaded as positional
@@ -19,34 +21,55 @@ import { compactRun } from '../core/session';
  * only ever calls through these, never touches a cache directly.
  */
 export interface PanelServices {
-  getSession: () => Session;
+  /** Session of one tenant. Throws if the tenant is no longer in the settings. */
+  getSession: (alias: string) => Session;
   getTenants: () => TenantEntry[];
-  getActiveTenantAlias: () => string;
+  /** Where a new tab opens when nothing says otherwise: the tenant of the tab last used. */
+  getDefaultTenantAlias: () => string;
+  setDefaultTenantAlias: (alias: string) => void;
   ensurePipelineResolved: (session: Session) => Promise<void>;
-  getDatabases: (connectionGuid: string, databaseNameHint: string, force: boolean) => Promise<string[]>;
-  getSchemaObjects: (connectionGuid: string, databaseName: string) => Promise<SchemaObject[]>;
+  getDatabases: (
+    alias: string,
+    connectionGuid: string,
+    databaseNameHint: string,
+    force: boolean,
+  ) => Promise<string[]>;
+  getSchemaObjects: (alias: string, connectionGuid: string, databaseName: string) => Promise<SchemaObject[]>;
   getColumns: (
+    alias: string,
     connectionGuid: string,
     databaseName: string,
     schema: string,
     table: string,
   ) => Promise<ColumnInfo[]>;
-  /** Fabric SQL connections the active tenant can use (cached; `force` re-lists). Never throws. */
-  getConnections: (force?: boolean) => Promise<FabricConnection[]>;
+  /** Fabric SQL connections that tenant can use (cached; `force` re-lists). Never throws. */
+  getConnections: (alias: string, force?: boolean) => Promise<FabricConnection[]>;
   /** Display name remembered for a connection GUID, if it was ever listed. */
   getConnectionName: (guid: string | undefined) => string | undefined;
 }
 
+/** Where a query tab points, and optionally the text to put in its editor. */
+export interface QueryTarget {
+  tenantAlias: string;
+  connectionGuid: string;
+  databaseName: string;
+  query?: string;
+}
+
+type TargetMessage = QueryTarget & { type: 'target'; run: boolean };
+
 type FromWebview =
   | { type: 'ready' }
-  | { type: 'run'; connectionGuid: string; databaseName: string; query: string }
+  | { type: 'run'; tenantAlias: string; connectionGuid: string; databaseName: string; query: string }
   | { type: 'cancel' }
   | { type: 'showLogs' }
   | { type: 'openSettings' }
   | { type: 'openGuide' }
   | { type: 'newTab'; connectionGuid: string; databaseName: string }
   | { type: 'editorState'; databaseName: string; empty: boolean }
-  | { type: 'switchTenant'; alias: string }
+  | { type: 'setTenant'; alias: string }
+  | { type: 'setEnvironment' }
+  | { type: 'loadHistory'; entry: HistoryEntry; run: boolean }
   | { type: 'addTenant' }
   | { type: 'refreshConnections' }
   | { type: 'listDatabases'; connectionGuid: string; databaseNameHint: string; force: boolean }
@@ -69,13 +92,23 @@ const HISTORY_CAP = 50;
 const PANEL_TITLE = 'GatePulse SQL';
 
 export class SqlPanel {
-  /** Every open query tab. Each one is its own webview (own editor, own results, own run). */
+  /** Every open query tab. Each one is its own webview (own tenant, editor, results, run). */
   private static readonly panels = new Set<SqlPanel>();
   private static lastActive: SqlPanel | undefined;
   private controller: AbortController | undefined;
+  /** True while the production confirmation dialog is open. */
+  private confirming = false;
   private disposed = false;
   /** Reported by the webview: lets "Select Top 100" reuse an untouched tab instead of opening another. */
   private editorEmpty = true;
+  private databaseName = '';
+  /** A postMessage sent before the webview's listener is attached is lost: what has to reach a tab
+   *  that is still loading waits here for its 'ready'. */
+  private ready = false;
+  private pendingTarget: TargetMessage | undefined;
+  /** UI-level dedup only (avoid two 'databasesLoading' messages in flight) — the actual fetch and
+   *  its cache live in extension.ts, shared with the sidebar tree. */
+  private readonly databasesInFlight = new Set<string>();
 
   /** The tab the user was last in (or, failing that, the most recently opened one). */
   static get current(): SqlPanel | undefined {
@@ -83,7 +116,7 @@ export class SqlPanel {
     return [...SqlPanel.panels].pop();
   }
 
-  /** Same entry point for every tab: a tenant switch or a settings change reaches all of them. */
+  /** Settings changed: every tab re-reads what is displayed around it. None changes target. */
   static refreshAllDefaults(): void {
     for (const p of SqlPanel.panels) p.refreshDefaults();
   }
@@ -91,14 +124,6 @@ export class SqlPanel {
   static invalidateAllSchemas(): void {
     for (const p of SqlPanel.panels) p.invalidateSchema();
   }
-  /** UI-level dedup only (avoid two 'databasesLoading' messages in flight) — the actual fetch and
-   *  its cache live in extension.ts, shared with the sidebar tree. */
-  private readonly databasesInFlight = new Set<string>();
-
-  /** Set right before a fresh panel's webview has finished loading (e.g. a schema-tree table
-   *  click): `prefillQuery()` posts immediately too, but that post is lost if the webview's own
-   *  message listener isn't attached yet — 'ready' re-sends whatever is still pending here. */
-  private pendingPrefill: { connectionGuid: string; databaseName: string; query: string } | undefined;
 
   /** Brings the current tab forward, or opens the first one. */
   static show(
@@ -114,11 +139,13 @@ export class SqlPanel {
     return SqlPanel.create(context, services, channel);
   }
 
-  /** Always opens a new tab (next to the current one, so tabs stay grouped). */
+  /** Always opens a new tab (next to the current one, so tabs stay grouped). Without a target it
+   *  opens on the default tenant and that tenant's default connection and database. */
   static create(
     context: vscode.ExtensionContext,
     services: PanelServices,
     channel: vscode.OutputChannel,
+    target?: QueryTarget,
   ): SqlPanel {
     const beside = SqlPanel.current?.panel.viewColumn;
     const panel = vscode.window.createWebviewPanel(
@@ -131,22 +158,61 @@ export class SqlPanel {
         localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
       },
     );
-    return new SqlPanel(panel, context, services, channel);
+    const tab = new SqlPanel(
+      panel,
+      context,
+      services,
+      channel,
+      target?.tenantAlias ?? services.getDefaultTenantAlias(),
+    );
+    if (target) tab.applyTarget(target);
+    return tab;
   }
 
-  /** For a command that fills in a query: reuses the current tab when its editor is still empty,
-   *  otherwise opens a new one — never overwrites what the user is writing. */
-  static forNewQuery(
+  /** For a command that fills in a query: reuses the current tab when it is untouched, otherwise
+   *  opens a new one — never overwrites what the user is writing, never moves it to another tenant. */
+  static openQuery(
     context: vscode.ExtensionContext,
     services: PanelServices,
     channel: vscode.OutputChannel,
+    target: QueryTarget,
   ): SqlPanel {
     const existing = SqlPanel.current;
-    if (existing?.editorEmpty) {
+    if (existing?.isReusable) {
       existing.panel.reveal();
+      existing.applyTarget(target);
       return existing;
     }
-    return SqlPanel.create(context, services, channel);
+    return SqlPanel.create(context, services, channel, target);
+  }
+
+  /** A query tab on this tenant: one that is already open, else an untouched one, else a new one. */
+  static openTenant(
+    context: vscode.ExtensionContext,
+    services: PanelServices,
+    channel: vscode.OutputChannel,
+    alias: string,
+  ): void {
+    const current = SqlPanel.current;
+    const open =
+      current?.tenantAlias === alias
+        ? current
+        : [...SqlPanel.panels].reverse().find((p) => p.tenantAlias === alias);
+    if (open) {
+      open.panel.reveal();
+      return;
+    }
+    if (current?.isReusable) {
+      current.panel.reveal();
+      current.changeTenant(alias);
+      return;
+    }
+    const tenant = services.getTenants().find((t) => t.alias === alias);
+    SqlPanel.create(context, services, channel, {
+      tenantAlias: alias,
+      connectionGuid: tenant?.connectionGuid ?? '',
+      databaseName: tenant?.databaseName ?? '',
+    });
   }
 
   private constructor(
@@ -154,12 +220,19 @@ export class SqlPanel {
     private readonly context: vscode.ExtensionContext,
     private readonly services: PanelServices,
     private readonly channel: vscode.OutputChannel,
+    /** The tenant this tab queries. It changes only through applyTarget(): an action on this tab, or
+     *  the reuse of this tab while it is untouched. Never because of another tab or the sidebar. */
+    private alias: string,
   ) {
     SqlPanel.panels.add(this);
     SqlPanel.lastActive = this;
+    services.setDefaultTenantAlias(alias);
     panel.webview.html = this.html();
+    this.updateTitle();
     panel.onDidChangeViewState((e) => {
-      if (e.webviewPanel.active) SqlPanel.lastActive = this;
+      if (!e.webviewPanel.active) return;
+      SqlPanel.lastActive = this;
+      services.setDefaultTenantAlias(this.alias);
     });
     panel.onDidDispose(() => {
       this.disposed = true;
@@ -178,27 +251,101 @@ export class SqlPanel {
     );
   }
 
-  /** Prefills the editor from outside (schema-tree table click) — 'ready' flushes this if the
-   *  webview wasn't loaded yet when this was called (see `pendingPrefill`). */
-  prefillQuery(connectionGuid: string, databaseName: string, query: string): void {
-    this.editorEmpty = !query.trim(); // known now, without waiting for the webview's report
-    this.pendingPrefill = { connectionGuid, databaseName, query };
-    void this.post({ type: 'prefillQuery', connectionGuid, databaseName, query });
+  get tenantAlias(): string {
+    return this.alias;
   }
 
-  /** Called after a tenant switch or a settings change — same entry point either way. */
+  /** Untouched: nothing written, nothing running. Only such a tab may be given another target from
+   *  outside (tree click, Select Top 100...). */
+  get isReusable(): boolean {
+    return this.editorEmpty && !this.controller && !this.confirming;
+  }
+
+  private get tenant(): TenantEntry | undefined {
+    return this.services.getTenants().find((t) => t.alias === this.alias);
+  }
+
+  private updateTitle(): void {
+    // Tenant first: with several tabs open, it is what must not be confused.
+    this.panel.title = this.alias
+      ? [this.alias, this.databaseName || PANEL_TITLE].join(' · ')
+      : PANEL_TITLE;
+  }
+
+  /** Points this tab at a target (and fills its editor, if the target carries a query). */
+  private applyTarget(target: QueryTarget, run = false): void {
+    this.alias = target.tenantAlias;
+    this.databaseName = target.databaseName.trim();
+    // Known now, without waiting for the webview's report.
+    if (target.query !== undefined) this.editorEmpty = !target.query.trim();
+    this.updateTitle();
+    if (this.panel.active) this.services.setDefaultTenantAlias(this.alias);
+    const message: TargetMessage = { type: 'target', ...target, run };
+    if (!this.ready) {
+      this.pendingTarget = message;
+      return;
+    }
+    void this.post(message);
+    this.refreshDefaults();
+  }
+
+  /** Moves this tab to another tenant, on that tenant's default connection and database. */
+  changeTenant(alias: string): void {
+    if (alias === this.alias) return;
+    if (this.controller || this.confirming) {
+      void vscode.window.showWarningMessage(
+        'GatePulse: a query is running in this tab. Wait for it to finish, or cancel it, before changing its tenant.',
+      );
+      return;
+    }
+    const tenant = this.services.getTenants().find((t) => t.alias === alias);
+    if (!tenant) return;
+    this.applyTarget({
+      tenantAlias: alias,
+      connectionGuid: tenant.connectionGuid ?? '',
+      databaseName: tenant.databaseName ?? '',
+    });
+  }
+
+  /** Replaces a query this tab was just given by a better version of it — unless it was edited. */
+  refineQuery(expected: string, query: string): void {
+    if (!this.ready) {
+      if (this.pendingTarget?.query === expected) this.pendingTarget.query = query;
+      return;
+    }
+    void this.post({ type: 'refineQuery', expected, query });
+  }
+
+  private problems(): string[] {
+    const tenants = this.services.getTenants();
+    if (!this.tenant) return [...checkTenants(tenants), unknownTenant(this.alias).message];
+    return [...checkTenants(tenants), ...checkConfig(this.services.getSession(this.alias).cfg)];
+  }
+
+  private tenantOptions() {
+    return this.services.getTenants().map((t) => ({
+      alias: t.alias,
+      tenantId: t.tenantId,
+      environment: t.environment ?? '',
+      production: isProductionEnvironment(t.environment),
+      connectionName: this.services.getConnectionName(t.connectionGuid),
+    }));
+  }
+
+  /** Re-sends what surrounds the query: tenants, problems, history. Never a new target. */
   refreshDefaults(): void {
-    const { cfg } = this.services.getSession();
+    if (!this.alias) {
+      // A tab opened before any tenant existed takes the first one that appears.
+      const first = this.services.getDefaultTenantAlias();
+      if (first) return this.changeTenant(first);
+    }
+    const tenant = this.tenant;
     void this.post({
       type: 'init',
-      defaults: { connectionGuid: cfg.connectionGuid, databaseName: cfg.databaseName },
-      configProblems: [...checkTenants(this.services.getTenants()), ...checkConfig(cfg)],
-      tenants: this.services.getTenants().map((t) => ({
-        alias: t.alias,
-        tenantId: t.tenantId,
-        connectionName: this.services.getConnectionName(t.connectionGuid),
-      })),
-      activeTenantAlias: this.services.getActiveTenantAlias(),
+      tenantAlias: this.alias,
+      defaults: { connectionGuid: tenant?.connectionGuid ?? '', databaseName: tenant?.databaseName ?? '' },
+      configProblems: this.problems(),
+      tenants: this.tenantOptions(),
       history: this.getHistory(),
     });
     void this.sendConnections(false);
@@ -208,21 +355,19 @@ export class SqlPanel {
    *  leaves the dropdown on manual GUID entry — and, once names are known, the tenant dropdown is
    *  re-sent so it can show the default connection's name. */
   private async sendConnections(force: boolean): Promise<void> {
-    if (checkConfig(this.services.getSession().cfg).length) return; // nothing to list with yet
-    const connections = await this.services.getConnections(force);
+    if (!this.tenant || checkConfig(this.services.getSession(this.alias).cfg).length) return; // nothing to list with yet
+    const alias = this.alias;
+    const connections = await this.services.getConnections(alias, force);
+    if (alias !== this.alias) return; // the tab moved to another tenant meanwhile
     await this.post({
       type: 'connections',
+      tenantAlias: alias,
       items: connections.map((c) => ({
         id: c.id,
         name: c.displayName,
         detail: c.gatewayId ? 'Gateway' : c.connectivityType,
       })),
-      tenants: this.services.getTenants().map((t) => ({
-        alias: t.alias,
-        tenantId: t.tenantId,
-        connectionName: this.services.getConnectionName(t.connectionGuid),
-      })),
-      activeTenantAlias: this.services.getActiveTenantAlias(),
+      tenants: this.tenantOptions(),
     });
   }
 
@@ -247,10 +392,11 @@ export class SqlPanel {
   private async onMessage(m: FromWebview): Promise<void> {
     switch (m.type) {
       case 'ready':
+        this.ready = true;
         this.refreshDefaults();
-        if (this.pendingPrefill) {
-          void this.post({ type: 'prefillQuery', ...this.pendingPrefill });
-          this.pendingPrefill = undefined;
+        if (this.pendingTarget) {
+          void this.post(this.pendingTarget);
+          this.pendingTarget = undefined;
         }
         return;
       case 'cancel':
@@ -263,23 +409,28 @@ export class SqlPanel {
         await vscode.commands.executeCommand('gatepulse.openGuide');
         return;
       case 'newTab':
-        // Same connection and database as this tab, empty editor.
+        // Same tenant, connection and database as this tab, empty editor.
         await vscode.commands.executeCommand('gatepulse.newQuery', {
-          tenantAlias: this.services.getActiveTenantAlias(),
+          tenantAlias: this.alias,
           connectionGuid: m.connectionGuid.trim(),
           databaseName: m.databaseName.trim(),
         });
         return;
       case 'editorState':
         this.editorEmpty = m.empty;
-        // The tab title carries the database so several tabs can be told apart.
-        this.panel.title = m.databaseName.trim() ? `${PANEL_TITLE} · ${m.databaseName.trim()}` : PANEL_TITLE;
+        this.databaseName = m.databaseName.trim();
+        this.updateTitle();
         return;
       case 'openSettings':
         await vscode.commands.executeCommand('workbench.action.openSettings', 'gatepulse');
         return;
-      case 'switchTenant':
-        return vscode.commands.executeCommand('gatepulse.switchTenant', m.alias);
+      case 'setTenant':
+        return this.changeTenant(m.alias);
+      case 'setEnvironment':
+        await vscode.commands.executeCommand('gatepulse.setTenantEnvironment', this.alias);
+        return;
+      case 'loadHistory':
+        return this.loadHistory(m.entry, m.run);
       case 'addTenant':
         return vscode.commands.executeCommand('gatepulse.addTenant');
       case 'refreshConnections':
@@ -297,25 +448,50 @@ export class SqlPanel {
     }
   }
 
+  /** A history entry goes back where it ran: loading it moves this tab to the entry's tenant. */
+  private async loadHistory(entry: HistoryEntry, run: boolean): Promise<void> {
+    if (this.controller || this.confirming) return;
+    if (!this.services.getTenants().some((t) => t.alias === entry.tenantAlias)) {
+      await this.post({
+        type: 'error',
+        error: {
+          kind: 'config',
+          message: `This query ran on the tenant "${entry.tenantAlias}", which is no longer in the GatePulse settings. It was not loaded.`,
+        },
+      });
+      return;
+    }
+    this.applyTarget(
+      {
+        tenantAlias: entry.tenantAlias,
+        connectionGuid: entry.connectionGuid,
+        databaseName: entry.databaseName,
+        query: entry.query,
+      },
+      run,
+    );
+  }
+
   private async handleListDatabases(m: Extract<FromWebview, { type: 'listDatabases' }>): Promise<void> {
     const connectionGuid = m.connectionGuid.trim();
     if (!isGuid(connectionGuid)) return; // silently ignored: the field isn't a usable GUID yet
-    if (this.databasesInFlight.has(connectionGuid)) return;
-    this.databasesInFlight.add(connectionGuid);
-    await this.post({ type: 'databasesLoading', connectionGuid });
+    const tenantAlias = this.alias;
+    const flight = `${tenantAlias}\n${connectionGuid}`;
+    if (this.databasesInFlight.has(flight)) return;
+    this.databasesInFlight.add(flight);
+    await this.post({ type: 'databasesLoading', tenantAlias, connectionGuid });
     try {
-      const session = this.services.getSession();
-      const problems = [...checkTenants(this.services.getTenants()), ...checkConfig(session.cfg)];
+      const problems = this.problems();
       if (problems.length) throw new Error(problems.join(' • '));
-      const names = await this.services.getDatabases(connectionGuid, m.databaseNameHint, m.force);
-      await this.post({ type: 'databases', connectionGuid, names });
+      const names = await this.services.getDatabases(tenantAlias, connectionGuid, m.databaseNameHint, m.force);
+      await this.post({ type: 'databases', tenantAlias, connectionGuid, names });
     } catch (err) {
       // Never blocking: the field stays a plain text input either way (V1-SCOPE.md §3's "repli").
       const error = serializeError(err);
-      this.services.getSession().logger.warn('panel.listDatabases.failed', `[${error.kind}] ${error.message}`);
-      await this.post({ type: 'databases', connectionGuid, names: [], error: error.message });
+      this.channel.appendLine(`panel.listDatabases.failed — [${error.kind}] ${error.message}`);
+      await this.post({ type: 'databases', tenantAlias, connectionGuid, names: [], error: error.message });
     } finally {
-      this.databasesInFlight.delete(connectionGuid);
+      this.databasesInFlight.delete(flight);
     }
   }
 
@@ -329,11 +505,11 @@ export class SqlPanel {
       return;
     }
     try {
-      const objects = await this.services.getSchemaObjects(connectionGuid, databaseName);
+      const objects = await this.services.getSchemaObjects(this.alias, connectionGuid, databaseName);
       await this.post({ type: 'tables', connectionGuid, databaseName, objects });
     } catch (err) {
       const error = serializeError(err);
-      this.services.getSession().logger.warn('panel.listTables.failed', `[${error.kind}] ${error.message}`);
+      this.channel.appendLine(`panel.listTables.failed — [${error.kind}] ${error.message}`);
       await this.post({ type: 'tables', connectionGuid, databaseName, objects: [] });
     }
   }
@@ -344,11 +520,11 @@ export class SqlPanel {
     const connectionGuid = m.connectionGuid.trim();
     const databaseName = m.databaseName.trim();
     try {
-      const columns = await this.services.getColumns(connectionGuid, databaseName, m.schema, m.table);
+      const columns = await this.services.getColumns(this.alias, connectionGuid, databaseName, m.schema, m.table);
       await this.post({ type: 'tableColumns', table: m.table, columns });
     } catch (err) {
       const error = serializeError(err);
-      this.services.getSession().logger.warn('panel.listTableColumns.failed', `[${error.kind}] ${error.message}`);
+      this.channel.appendLine(`panel.listTableColumns.failed — [${error.kind}] ${error.message}`);
       await this.post({ type: 'tableColumns', table: m.table, columns: [] });
     }
   }
@@ -382,22 +558,72 @@ export class SqlPanel {
     }
   }
 
+  /** Modal, and on the extension's side: every way of running a query goes through here. */
+  private async confirmProductionRun(
+    tenant: TenantEntry,
+    target: { connectionGuid: string; databaseName: string },
+    query: string,
+    operations: string[],
+  ): Promise<boolean> {
+    const button = `Run on ${tenant.environment}`;
+    const lines = query.trim().split(/\r?\n/);
+    const preview = lines.slice(0, 12).join('\n').slice(0, 800);
+    this.confirming = true;
+    try {
+      const answer = await vscode.window.showWarningMessage(
+        `This query can modify ${tenant.environment} (${operations.join(', ')}). Run it?`,
+        {
+          modal: true,
+          detail: [
+            `Tenant: ${tenant.alias}`,
+            `Connection: ${this.services.getConnectionName(target.connectionGuid) ?? target.connectionGuid}`,
+            `Database: ${target.databaseName || 'default'}`,
+            '',
+            preview + (preview.length < query.trim().length ? '\n…' : ''),
+          ].join('\n'),
+        },
+        button,
+      );
+      return answer === button;
+    } finally {
+      this.confirming = false;
+    }
+  }
+
   private async execute(m: Extract<FromWebview, { type: 'run' }>): Promise<void> {
-    if (this.controller) {
+    if (this.controller || this.confirming) {
       void vscode.window.showWarningMessage('GatePulse: a query is already running.');
       return;
     }
-    const session = this.services.getSession();
-    const problems = [...checkTenants(this.services.getTenants()), ...checkConfig(session.cfg)];
+    const alias = this.alias;
+    if (m.tenantAlias !== alias) {
+      await this.post({
+        type: 'error',
+        error: {
+          kind: 'config',
+          message: `Nothing was sent: Run was pressed for "${m.tenantAlias}" but this tab is now on "${alias}". Check the target and run again.`,
+        },
+      });
+      return;
+    }
+    const problems = this.problems();
     const conn = { connectionGuid: m.connectionGuid.trim(), databaseName: m.databaseName.trim() };
     if (!isGuid(conn.connectionGuid))
       problems.push(`connectionGuid is not a GUID: "${conn.connectionGuid}"`);
     if (!m.query.trim()) problems.push('query is empty');
-    if (problems.length) {
+    const tenant = this.tenant;
+    if (problems.length || !tenant) {
       await this.post({ type: 'error', error: { kind: 'config', message: problems.join(' • ') } });
       return;
     }
 
+    if (isProductionEnvironment(tenant.environment)) {
+      const operations = findWriteOperations(m.query);
+      if (operations.length && !(await this.confirmProductionRun(tenant, conn, m.query, operations))) return;
+      if (this.disposed || this.alias !== alias || this.controller) return;
+    }
+
+    const session = this.services.getSession(alias);
     this.controller = new AbortController();
     await this.post({ type: 'busy' });
     // Logs stay opt-in: the "Logs" button in the header calls channel.show() on demand — a run
@@ -438,7 +664,7 @@ export class SqlPanel {
       await this.addHistory({
         query: m.query,
         timestamp: new Date().toISOString(),
-        tenantAlias: this.services.getActiveTenantAlias(),
+        tenantAlias: alias,
         connectionGuid: conn.connectionGuid,
         databaseName: conn.databaseName,
         succeeded,
@@ -466,72 +692,88 @@ export class SqlPanel {
   <title>GatePulse SQL</title>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark"><i class="codicon codicon-database"></i></span>
-      <span class="brand-title">GatePulse</span>
-    </div>
-    <div class="topbar-actions">
-      <button id="newTab" class="icon-btn ghost" title="New query tab (same connection and database)"><i class="codicon codicon-new-file"></i></button>
-      <button id="openGuide" class="icon-btn ghost" title="Open the GatePulse guide"><i class="codicon codicon-book"></i></button>
-      <button id="showLogs" class="icon-btn ghost" title="Show GatePulse logs"><i class="codicon codicon-output"></i></button>
-      <button id="openSettings" class="icon-btn ghost" title="GatePulse settings"><i class="codicon codicon-gear"></i></button>
-    </div>
-  </header>
-
-  <div id="configProblems" class="banner hidden"></div>
-
-  <section class="context-bar">
-    <div class="ctx">
-      <label for="tenantSelect"><i class="codicon codicon-organization"></i> Tenant</label>
-      <div class="with-button">
-        <select id="tenantSelect"></select>
-        <button id="addTenant" class="icon-btn secondary" title="Add a tenant"><i class="codicon codicon-add"></i></button>
-      </div>
-    </div>
-    <div class="ctx">
-      <label for="connectionSelect"><i class="codicon codicon-plug"></i> Connection</label>
-      <div class="with-button">
-        <select id="connectionSelect"></select>
-        <button id="refreshConnections" class="icon-btn secondary" title="Refresh the connection list"><i class="codicon codicon-refresh"></i></button>
-      </div>
-      <input id="connectionGuid" class="hidden" spellcheck="false" placeholder="Connection GUID: 00000000-0000-0000-0000-000000000000">
-    </div>
-    <div class="ctx">
-      <label for="databaseName"><i class="codicon codicon-server"></i> Database</label>
-      <div class="with-button">
-        <select id="databaseSelect"></select>
-        <button id="refreshDatabases" class="icon-btn secondary" title="Refresh the database list"><i class="codicon codicon-refresh"></i></button>
-      </div>
-      <input id="databaseName" class="hidden" spellcheck="false" placeholder="Database name (default: master)">
-      <div id="databaseHint" class="field-hint hidden"></div>
-    </div>
-  </section>
-
-  <section class="card editor-card">
-    <div class="card-toolbar">
-      <span class="card-title"><i class="codicon codicon-code"></i> Query</span>
-      <span id="status" class="status hidden"><span class="spinner"></span><span id="statusText">Running…</span><span id="elapsed" class="elapsed"></span></span>
+  <div class="shell">
+    <header class="toolbar">
+      <button id="run" class="primary run-btn"><i class="codicon codicon-play"></i><span id="runLabel">Run</span><kbd>Ctrl+Enter</kbd></button>
+      <button id="cancel" class="stop-btn hidden" disabled><i class="codicon codicon-debug-stop"></i>Stop</button>
+      <span class="on">on</span>
+      <button id="envBadge" class="env-badge hidden" type="button" title="Change this tenant's environment badge"></button>
+      <select id="tenantSelect" class="crumb" aria-label="Tenant" title="Tenant of this tab"></select>
+      <i class="codicon codicon-chevron-right crumb-sep" aria-hidden="true"></i>
+      <select id="connectionSelect" class="crumb" aria-label="Connection" title="Connection"></select>
+      <input id="connectionGuid" class="crumb-input hidden" spellcheck="false" aria-label="Connection GUID" placeholder="Connection GUID">
+      <i class="codicon codicon-chevron-right crumb-sep" aria-hidden="true"></i>
+      <select id="databaseSelect" class="crumb crumb-strong" aria-label="Database" title="Database of this tab"></select>
+      <input id="databaseName" class="crumb-input hidden" spellcheck="false" aria-label="Database name" placeholder="Database (default: master)">
+      <i id="databasesLoading" class="codicon codicon-loading codicon-modifier-spin crumb-loading hidden" title="Loading databases…"></i>
       <span class="spacer"></span>
-      <button id="cancel" class="secondary" disabled><i class="codicon codicon-debug-stop"></i> Cancel</button>
-      <button id="run" class="primary"><i class="codicon codicon-play"></i> <span id="runLabel">Run</span> <kbd>Ctrl+Enter</kbd></button>
-    </div>
-    <div id="queryEditor" class="query-editor"></div>
-  </section>
+      <button id="newTab" title="New query tab on the same tenant, connection and database"><i class="codicon codicon-add"></i>New tab</button>
+      <div class="more">
+        <button id="more" class="icon-btn" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" title="More actions"><i class="codicon codicon-ellipsis"></i></button>
+        <div id="moreMenu" class="menu hidden" role="menu">
+          <button id="addTenant" role="menuitem"><i class="codicon codicon-organization"></i>Add a tenant</button>
+          <button id="refreshConnections" role="menuitem"><i class="codicon codicon-refresh"></i>Refresh connections</button>
+          <button id="refreshDatabases" role="menuitem"><i class="codicon codicon-refresh"></i>Refresh databases</button>
+          <button id="openGuide" role="menuitem"><i class="codicon codicon-book"></i>Open the guide</button>
+          <button id="showLogs" role="menuitem"><i class="codicon codicon-output"></i>Show logs</button>
+          <button id="openSettings" role="menuitem"><i class="codicon codicon-gear"></i>Settings</button>
+        </div>
+      </div>
+    </header>
 
-  <section id="alertBanner" class="alert-banner hidden"></section>
-  <section id="error" class="error hidden"></section>
-  <section id="result">
-    <div id="resultEmpty" class="empty-state">
-      <i class="codicon codicon-table"></i>
-      <p>Your query results will appear here.</p>
-    </div>
-  </section>
+    <div id="configProblems" class="banner hidden"></div>
+    <div id="databaseHint" class="field-hint hidden"></div>
 
-  <details id="history" class="card history hidden">
-    <summary>Query history</summary>
-    <ul id="historyList"></ul>
-  </details>
+    <div id="queryEditor" class="query-editor">
+      <div id="selectionHint" class="selection-hint hidden"></div>
+    </div>
+    <div id="splitter" class="splitter" role="separator" aria-orientation="horizontal" aria-label="Resize the editor" tabindex="0"></div>
+
+    <section class="pane">
+      <div class="pane-tabs" role="tablist">
+        <button id="tabResults" class="tab" role="tab" aria-selected="true">Results <span id="rowBadge" class="count hidden"></span></button>
+        <button id="tabHistory" class="tab" role="tab" aria-selected="false">History</button>
+        <div id="resultTools" class="result-tools hidden">
+          <input id="rowFilter" type="text" spellcheck="false" aria-label="Filter rows" placeholder="Filter rows…">
+          <button id="copyRows" title="Copy the rows shown, with their headers"><i class="codicon codicon-copy"></i><span id="copyLabel">Copy</span></button>
+          <button id="exportCsv" title="Export the rows shown (filter and sort applied)"><i class="codicon codicon-desktop-download"></i>Export CSV</button>
+        </div>
+      </div>
+      <div id="paneBody" class="pane-body">
+        <div id="resultsView" class="view" role="tabpanel">
+          <div class="results-scroll">
+            <section id="alertBanner" class="alert-banner hidden"></section>
+            <section id="error" class="error hidden"></section>
+            <div id="emptyState" class="empty-state">
+              <i class="codicon codicon-table empty-icon" aria-hidden="true"></i>
+              <p id="emptyTitle" class="empty-title">Your query results will appear here.</p>
+              <p id="emptyHint">Press Ctrl+Enter to run. Select part of the text to run only that part.</p>
+              <button id="emptyAddTenant" class="primary hidden">Add a tenant</button>
+            </div>
+            <section id="result"></section>
+          </div>
+        </div>
+        <div id="historyView" class="view history-view hidden" role="tabpanel">
+          <input id="historySearch" type="text" spellcheck="false" aria-label="Search history" placeholder="Search history by text, tenant or database…">
+          <div id="historyList" class="history-scroll"></div>
+        </div>
+        <div id="status" class="running-layer hidden" role="status">
+          <div class="running-card">
+            <div class="running-head"><b id="statusText">Preparing…</b><span id="elapsed" class="elapsed"></span></div>
+            <ol id="steps" class="steps">
+              <li>Signing in to Fabric</li>
+              <li>Starting the pipeline</li>
+              <li>Waiting in the Fabric queue</li>
+              <li>Running the query</li>
+              <li>Reading the result</li>
+            </ol>
+            <div id="runningNote" class="running-note hidden">Your previous result stays here until the new one arrives.</div>
+          </div>
+        </div>
+      </div>
+      <footer id="footer" class="pane-footer"></footer>
+    </section>
+  </div>
 
   <script nonce="${nonce}" src="${media('vendor/codemirror/codemirror.js')}"></script>
   <script nonce="${nonce}" src="${media('vendor/codemirror/mode/sql/sql.js')}"></script>
