@@ -823,10 +823,14 @@
 
   function copyTable(t, label) {
     // Tab-separated, so it pastes into a spreadsheet as cells. Text that a spreadsheet would read
-    // as a formula gets the same leading quote as in the CSV export; numbers are left alone.
+    // as a formula gets a leading quote; numbers don't. Same rule as the CSV export
+    // (src/extension/csv.ts): keep the two in step.
     const field = (v) => {
-      const s = cellText(v).replace(/[\t\r\n]+/g, ' ');
-      return typeof v === 'string' && /^[=+\-@]/.test(s) && Number.isNaN(Number(s)) ? `'${s}` : s;
+      const text = cellText(v);
+      const s = text.replace(/[\t\r\n]+/g, ' ');
+      const quote =
+        typeof v === 'string' && /^[=+\-@\t\r]/.test(text) && !/^-(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?$/.test(text);
+      return quote ? `'${s}` : s;
     };
     const lines = [t.columns.map(field).join('\t'), ...t.getVisibleRows().map((row) => t.columns.map((c) => field(row[c])).join('\t'))];
     const restore = label.textContent;

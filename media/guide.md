@@ -158,7 +158,7 @@ This is a guard against a slip, **not a permission system**: it reads the query 
 - **Sort** by clicking a column header (ascending → descending → none).
 - **Filter** with the *Filter rows…* box: a row stays if every word you type appears in one of its cells (case-insensitive).
 - **Copy** puts the rows currently shown on the clipboard, with their headers, tab-separated — they paste into a spreadsheet as cells.
-- **Export CSV** saves the rows **currently shown** (after filter and sort) through a save dialog. Cells starting with `=`, `+`, `-` or `@` are prefixed with a quote so spreadsheets don't interpret them as formulas.
+- **Export CSV** saves the rows **currently shown** (after filter and sort) through a save dialog. Numbers, negative ones included, are exported as numbers. Text starting with `=`, `+`, `-` or `@` is prefixed with a quote so spreadsheets don't interpret it as a formula. **Copy** follows the same rule.
 - The bottom line gives the row and column count (`12 of 340 rows` while filtering). `NULL` values are shown dimmed, numeric columns are right-aligned.
 
 Above the table, a coloured **banner** appears only when something deserves attention:

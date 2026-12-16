@@ -13,6 +13,7 @@ import type { Session } from '../core/session';
 import { compactRun } from '../core/session';
 import { unknownTenant } from '../core/sessionPool';
 import { findWriteOperations, isProductionEnvironment } from '../core/sqlGuard';
+import { toCsv } from './csv';
 
 /**
  * Everything the panel needs from extension.ts, bundled instead of threaded as positional
@@ -784,21 +785,4 @@ export class SqlPanel {
 </body>
 </html>`;
   }
-}
-
-function csvCell(v: unknown): string {
-  if (v === null || v === undefined) return '';
-  let s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-  // Formula injection: Excel/LibreOffice/Sheets can interpret a cell starting with =, +, -, @, a
-  // tab or a CR as a formula when the CSV is later opened — a query result column isn't something
-  // GatePulse controls the content of. Prefixing a single quote is Excel's own "force text" escape;
-  // it's visible but harmless, and cheaper than rejecting/altering the exported value otherwise.
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-  return /["\n,\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
-function toCsv(columns: string[], rows: Record<string, unknown>[]): string {
-  const lines = [columns.map(csvCell).join(',')];
-  for (const row of rows) lines.push(columns.map((c) => csvCell(row[c])).join(','));
-  return lines.join('\r\n');
 }
