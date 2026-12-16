@@ -50,6 +50,11 @@
   const saved = vscode.getState() || {};
   if (saved.connectionGuid) inputs.connectionGuid.value = saved.connectionGuid;
   if (saved.databaseName) inputs.databaseName.value = saved.databaseName;
+  // The tenant this tab queries. The extension owns it; this is the copy the tab displays, and it
+  // is sent with every Run so that a query can never leave for a tenant other than the one shown.
+  let tenantAlias = typeof saved.tenantAlias === 'string' ? saved.tenantAlias : '';
+  let tenants = [];
+  let initialized = false;
 
   // eslint-disable-next-line no-undef
   const cm = CodeMirror($('queryEditor'), {
@@ -99,6 +104,7 @@
   };
   const persist = () => {
     vscode.setState({
+      tenantAlias,
       connectionGuid: inputs.connectionGuid.value,
       databaseName: inputs.databaseName.value,
       query: cm.getValue(),
@@ -112,18 +118,6 @@
   let timer = 0;
   let startedAt = 0;
 
-  // Tracks which tenant the fields currently reflect, so a real tenant switch (dropdown, tree, "+
-  // Tenant") can force-refresh connectionGuid/databaseName from the new tenant's own defaults —
-  // leaving the previous tenant's connection in place used to silently send queries to the wrong
-  // workspace. `tenantInitialized` distinguishes that from the panel's very first 'init', where
-  // whatever vscode.getState() already restored should win instead.
-  let currentTenantAlias = null;
-  let tenantInitialized = false;
-  // Set when a history entry belonging to a different tenant is loaded/run: switching tenant first
-  // (posted below) triggers a fresh 'init', which then applies this entry's own values instead of
-  // the new tenant's stored defaults.
-  let pendingHistoryAction = null;
-
   // ---------------------------------------------------------------- actions
   const conn = () => ({ connectionGuid: inputs.connectionGuid.value, databaseName: inputs.databaseName.value });
   function tryRun() {
@@ -132,7 +126,7 @@
   // With text selected, only that text runs, as in SSMS. A selection holding nothing but whitespace
   // is sent as it is and refused as an empty query: it must never fall back to the whole editor.
   const run = () =>
-    vscode.postMessage({ type: 'run', ...conn(), query: cm.somethingSelected() ? cm.getSelection() : cm.getValue() });
+    vscode.postMessage({ type: 'run', tenantAlias, ...conn(), query: cm.somethingSelected() ? cm.getSelection() : cm.getValue() });
   cm.on('cursorActivity', () => {
     $('runLabel').textContent = cm.somethingSelected() ? 'Run selection' : 'Run';
   });
@@ -154,8 +148,13 @@
   $('openGuide').addEventListener('click', () => vscode.postMessage({ type: 'openGuide' }));
   $('showLogs').addEventListener('click', (e) => (e.preventDefault(), vscode.postMessage({ type: 'showLogs' })));
   $('openSettings').addEventListener('click', (e) => (e.preventDefault(), vscode.postMessage({ type: 'openSettings' })));
-  tenantSelect.addEventListener('change', () => vscode.postMessage({ type: 'switchTenant', alias: tenantSelect.value }));
+  tenantSelect.addEventListener('change', () => {
+    vscode.postMessage({ type: 'setTenant', alias: tenantSelect.value });
+    // The extension answers with a 'target' if the tab moves. Until then, keep showing where we are.
+    tenantSelect.value = tenantAlias;
+  });
   $('addTenant').addEventListener('click', () => vscode.postMessage({ type: 'addTenant' }));
+  $('envBadge').addEventListener('click', () => vscode.postMessage({ type: 'setEnvironment' }));
 
   // ---------------------------------------------------------------- database picker
   // Fired on blur/commit (not every keystroke) so a half-typed GUID never triggers a run.
@@ -411,57 +410,48 @@
     const m = event.data;
     switch (m.type) {
       case 'init': {
-        const isSwitch = tenantInitialized && m.activeTenantAlias !== currentTenantAlias;
-        if (isSwitch) {
-          // A real tenant switch: this tenant's own connection/database replace whatever was left
-          // typed for the previous one — otherwise a stale connectionGuid gets run through the new
-          // tenant's pipeline without any indication anything changed.
+        if (m.tenantAlias !== tenantAlias) {
+          // What was restored belongs to another tenant, or to none: start from this one's defaults.
+          resetForTenant(m.tenantAlias);
           inputs.connectionGuid.value = m.defaults.connectionGuid || '';
           inputs.databaseName.value = m.defaults.databaseName || '';
-        } else {
-          // First load: keep whatever vscode.getState() already restored for this tenant, falling
-          // back to its stored defaults only if nothing was persisted.
-          if (!inputs.connectionGuid.value) inputs.connectionGuid.value = m.defaults.connectionGuid || '';
+          persist();
+        } else if (!inputs.connectionGuid.value) {
+          // Same tenant: a connection the user picked is never replaced. An empty one is filled in.
+          inputs.connectionGuid.value = m.defaults.connectionGuid || '';
           if (!inputs.databaseName.value) inputs.databaseName.value = m.defaults.databaseName || '';
         }
-        tenantInitialized = true;
-        currentTenantAlias = m.activeTenantAlias;
-        if (isSwitch) {
-          manualMode = false;
-          databaseManual = false;
-        }
+        initialized = true;
         syncConnectionUI();
-
-        renderTenants(m.tenants, m.activeTenantAlias);
+        renderTenants(m.tenants);
         const problems = m.configProblems.filter((p) => !p.startsWith('No tenant configured'));
         const banner = $('configProblems');
         banner.classList.toggle('hidden', problems.length === 0);
         banner.textContent = problems.length ? `Incomplete configuration: ${problems.join(' • ')}` : '';
         renderHistory(m.history || []);
-
-        if (pendingHistoryAction) {
-          // Resuming a history entry that belonged to a different tenant: its own connection/
-          // database/query replace whatever was just applied above, tenant-switch or not.
-          const { entry, execute } = pendingHistoryAction;
-          pendingHistoryAction = null;
-          const matched = m.activeTenantAlias === entry.tenantAlias;
-          inputs.connectionGuid.value = entry.connectionGuid;
-          inputs.databaseName.value = entry.databaseName;
-          cm.setValue(entry.query);
-          persist();
-          syncConnectionUI();
-          requestDatabases(false);
-          warmTables();
-          // Only auto-run if the switch actually landed on the entry's tenant (e.g. not deleted
-          // since) — loading without running is always safe, running against the wrong tenant isn't.
-          if (execute && matched) run();
-        } else {
-          if (isSwitch) persist();
-          requestDatabases(false); // uses the panel-side cache if this connection was already resolved this session
-          warmTables();
-        }
+        requestDatabases(false); // uses the extension-side cache if this connection was already resolved
+        warmTables();
         break;
       }
+      case 'target': {
+        // Another target for this tab: its tenant menu, a history entry, or a query opened into it.
+        if (m.tenantAlias !== tenantAlias) resetForTenant(m.tenantAlias);
+        manualMode = false;
+        databaseManual = false;
+        inputs.connectionGuid.value = m.connectionGuid;
+        inputs.databaseName.value = m.databaseName;
+        if (typeof m.query === 'string') cm.setValue(m.query);
+        persist();
+        renderTenants(tenants);
+        syncConnectionUI();
+        requestDatabases(false);
+        warmTables();
+        if (m.run) run();
+        break;
+      }
+      case 'refineQuery':
+        if (cm.getValue() === m.expected) cm.setValue(m.query);
+        break;
       case 'invalidateSchema':
         tablesForSchema = null;
         columnsBySchema.clear();
@@ -473,24 +463,18 @@
         onConnectionChanged();
         break;
       case 'connections':
+        if (m.tenantAlias !== tenantAlias) break; // listed for a tenant this tab has left
         connections = m.items;
-        renderTenants(m.tenants, m.activeTenantAlias);
+        renderTenants(m.tenants);
         syncConnectionUI();
-        break;
-      case 'prefillQuery':
-        inputs.connectionGuid.value = m.connectionGuid;
-        inputs.databaseName.value = m.databaseName;
-        cm.setValue(m.query);
-        persist();
-        syncConnectionUI();
-        requestDatabases(false);
-        warmTables();
         break;
       case 'databasesLoading':
-        if (m.connectionGuid === inputs.connectionGuid.value.trim()) setDatabasesLoading(true);
+        if (m.tenantAlias === tenantAlias && m.connectionGuid === inputs.connectionGuid.value.trim())
+          setDatabasesLoading(true);
         break;
       case 'databases':
-        if (m.connectionGuid !== inputs.connectionGuid.value.trim()) break; // stale: field changed meanwhile
+        // stale: the tab changed tenant or connection meanwhile
+        if (m.tenantAlias !== tenantAlias || m.connectionGuid !== inputs.connectionGuid.value.trim()) break;
         setDatabasesLoading(false);
         renderDatabaseOptions(m.connectionGuid, m.names, !!m.error);
         $('databaseHint').classList.toggle('hidden', !m.error);
@@ -540,17 +524,45 @@
   vscode.postMessage({ type: 'ready' });
 
   // ---------------------------------------------------------------- tenants
-  function renderTenants(tenants, activeAlias) {
+  /** What belongs to the tenant being left — its lists, and the results on screen — goes with it. */
+  function resetForTenant(alias) {
+    tenantAlias = alias;
+    connections = [];
+    manualMode = false;
+    databaseManual = false;
+    databaseNames = [];
+    databasesGuid = '';
+    databasesFailed = false;
+    setDatabasesLoading(false);
+    if (initialized) clearResults();
+  }
+
+  function clearResults() {
+    for (const id of ['error', 'alertBanner']) $(id).classList.add('hidden');
+    $('result').replaceChildren();
+  }
+
+  function renderTenants(list) {
+    tenants = list;
+    const current = tenants.find((t) => t.alias === tenantAlias);
     tenantSelect.disabled = tenants.length === 0;
-    if (tenants.length === 0) {
+    if (tenants.length === 0 && !tenantAlias) {
       tenantSelect.replaceChildren(el('option', {}, 'No tenant configured'));
-      return;
+    } else {
+      // "Alias · connection name": the tenant's default connection, so it's clear where you are.
+      const options = tenants.map((t) => el('option', { value: t.alias }, t.connectionName ? `${t.alias} · ${t.connectionName}` : t.alias));
+      if (!current) {
+        options.unshift(el('option', { value: tenantAlias, disabled: true }, tenantAlias ? `${tenantAlias} (no longer configured)` : 'Select a tenant…'));
+      }
+      tenantSelect.replaceChildren(...options);
+      tenantSelect.value = tenantAlias;
     }
-    // "Alias · connection name": the tenant's default connection, so it's clear where you are.
-    tenantSelect.replaceChildren(
-      ...tenants.map((t) => el('option', { value: t.alias }, t.connectionName ? `${t.alias} · ${t.connectionName}` : t.alias)),
-    );
-    tenantSelect.value = tenants.some((t) => t.alias === activeAlias) ? activeAlias : tenants[0].alias;
+    const badge = $('envBadge');
+    badge.classList.toggle('hidden', !current);
+    badge.classList.toggle('unset', !!current && !current.environment);
+    badge.classList.toggle('production', !!current && current.production);
+    badge.textContent = current ? current.environment || 'Set environment' : '';
+    document.body.classList.toggle('production', !!current && current.production);
   }
 
   // ---------------------------------------------------------------- history
@@ -561,28 +573,9 @@
     section.classList.toggle('hidden', entries.length === 0);
     $('historyList').replaceChildren(
       ...entries.map((h) => {
-        const applyEntry = () => {
-          inputs.connectionGuid.value = h.connectionGuid;
-          inputs.databaseName.value = h.databaseName;
-          cm.setValue(h.query);
-          persist();
-          syncConnectionUI();
-          requestDatabases(false);
-          warmTables();
-        };
-        // A history entry belongs to whichever tenant was active when it ran — loading its
-        // connectionGuid/databaseName as-is while a *different* tenant is active would query the
-        // right-looking connection through the wrong tenant's pipeline/workspace/credentials.
-        // Switch first when needed; 'init' picks pendingHistoryAction back up once the switch lands.
-        const load = (execute) => {
-          if (h.tenantAlias && h.tenantAlias !== currentTenantAlias) {
-            pendingHistoryAction = { entry: h, execute };
-            vscode.postMessage({ type: 'switchTenant', alias: h.tenantAlias });
-            return;
-          }
-          applyEntry();
-          if (execute) run();
-        };
+        // Loading goes through the extension: an entry belongs to the tenant it ran on, and putting
+        // its connection into a tab on another tenant would send it through the wrong workspace.
+        const load = (execute) => vscode.postMessage({ type: 'loadHistory', entry: h, run: execute });
         return el(
           'li',
           { className: 'history-item', onclick: () => load(false), title: 'Load into the editor without running' },

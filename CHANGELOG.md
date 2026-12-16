@@ -2,6 +2,27 @@
 
 All notable changes to GatePulse are documented here.
 
+## [1.3.0] - 2026-12-16
+
+### Added
+- Environment badge per tenant (`PROD`, `RECETTE`, `DEV` or any label), shown in the query panel and
+  in the sidebar. Set it from the badge itself, from a right-click on the tenant
+  (`Set Tenant Environment`) or with `"environment"` in `gatepulse.tenants`.
+- On a tenant whose environment starts with `prod`, running a query that can modify data or schema
+  asks for confirmation first, showing the tenant, connection, database and query.
+
+### Changed
+- The tenant now belongs to the query tab. Changing a tab's tenant leaves the other tabs where they
+  are, and two tabs can query two tenants at the same time. The tab title starts with its tenant.
+- Expanding a tenant in the sidebar only browses it. It used to make that tenant the active one for
+  every open tab, so looking something up in another tenant could move the query you were about to
+  run.
+- `Select Top 100 Rows` and `Search Objects` open on the tenant of the object, in a new tab if the
+  current one holds a query.
+- `Switch Tenant` moves the current tab only.
+- A tab whose tenant was removed from the settings refuses to run instead of falling back to another
+  tenant.
+
 ## [1.2.2] - 2026-12-16
 
 ### Fixed
