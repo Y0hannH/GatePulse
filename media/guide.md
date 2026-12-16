@@ -96,16 +96,22 @@ Tenant            ← "+" adds a connection
 
 ## 4. The SQL panel
 
-The top strip tells you **where you are**:
+A query tab has three parts, top to bottom: the **toolbar** (run, and where the query runs), the **editor**, and the **results**.
 
-| Field | Meaning |
+### Toolbar: where the query runs
+
+The toolbar reads as a sentence: **Run** *on* `PROD` *tenant* › *connection* › *database*.
+
+| Part | Meaning |
 |---|---|
-| **Tenant** | The tenant **this tab** queries, shown as `alias · default connection name`. Changing it moves this tab to the other tenant, on that tenant's default connection and database; other tabs stay where they are. **+** adds a tenant. |
-| **Environment** | The badge above the tenant: `PROD`, `RECETTE`, `DEV` or any label you choose. Click it (or *Set environment*) to change it. See [Production tenants](#production-tenants). |
-| **Connection** | The Fabric connection the query goes through, by name. *Enter a GUID manually…* is the fallback if the list is unavailable or the connection is not in it. ↻ re-lists connections. |
-| **Database** | The database the query runs in, picked from a dropdown; ↻ refreshes the list. Databases you added by hand are included. *Default (master)* uses the connection's default catalog; *Enter a name manually…* is the fallback for a database that is not listed (it is also what you get when the list cannot be loaded). |
+| **Environment badge** | `PROD`, `RECETTE`, `DEV` or any label you choose for the tenant. Click it (or *Set environment*) to change it. On production the tab also gets a red line along its top. See [Production tenants](#production-tenants). |
+| **Tenant** | The tenant **this tab** queries. Changing it moves this tab to the other tenant, on that tenant's default connection and database; other tabs stay where they are. |
+| **Connection** | The Fabric connection the query goes through, by name. *Enter a GUID manually…* is the fallback if the list is unavailable or the connection is not in it. |
+| **Database** | The database the query runs in, picked from a dropdown. Databases you added by hand are included. *Default (master)* uses the connection's default catalog; *Enter a name manually…* is the fallback for a database that is not listed (it is also what you get when the list cannot be loaded). |
 
-Below is the **editor** (CodeMirror):
+On the right: **New tab**, and the **⋯** menu with *Add a tenant*, *Refresh connections*, *Refresh databases*, *Open the guide*, *Show logs* and *Settings*.
+
+### Editor
 
 - T-SQL syntax highlighting, line numbers, bracket matching and auto-closing.
 - **Autocomplete**: `Ctrl+Space` anywhere, and automatically after a `.`
@@ -114,18 +120,24 @@ Below is the **editor** (CodeMirror):
   - `table.` → that table's columns.
   
   Each kind has its own icon. Names come from the same cache as the sidebar, warmed as soon as connection and database are set.
-- **Run** (`Ctrl+Enter`) and **Cancel**. While a query runs you see a *Running…* indicator; Cancel stops the job.
+- **Run** with the button or `Ctrl+Enter`.
 - **Run a part of the editor**: select some text and the button becomes **Run selection** — only the selected text is sent, the rest of the editor is not executed. With nothing selected, Run sends the whole editor.
-- The editor can be resized by dragging its bottom edge. The panel remembers your connection, database and query across reloads.
+- **Resize** the editor by dragging the handle between the editor and the results (or focus the handle and use `↑` / `↓`). Double-click the handle to get the default height back. The tab remembers this height, along with your connection, database and query, across reloads.
 
-**Query history** (below the results) keeps your last 50 queries — text, tenant, connection, database and success flag, **never the results**. Click an entry to load it into the editor *without* running; click its ▶ to load **and** run. An entry goes back where it ran: loading one from another tenant moves the tab to that tenant.
+### While a query runs
+
+**Run** becomes **Stop**, which cancels the job. A card shows which step the run has reached — signing in, starting the pipeline, waiting in the Fabric queue, running the query, reading the result — and how many seconds it has taken so far. Your previous result stays on screen, dimmed, until the new one arrives.
+
+### History
+
+The **History** tab, next to Results, keeps your last 50 queries, grouped by day — text, tenant, connection, database and success flag, **never the results**. Search it by text, tenant or database. Click an entry to load it into the editor *without* running; hover it and click ▶ to load **and** run. An entry goes back where it ran: loading one from another tenant moves the tab to that tenant.
 
 ### Several query tabs
 
 Each tab is independent: its own **tenant**, connection, database, query and results, and it can run while another tab runs. You can keep a tab on a client's production and another on their test environment side by side. Open one with:
 
 - the **New Query** icon (or right-click) on a database row — the tab opens on that database;
-- the **new tab** button in the panel header — same tenant, connection and database as the current tab, empty editor;
+- the **New tab** button in the toolbar — same tenant, connection and database as the current tab, empty editor;
 - **GatePulse: New Query** in the Command Palette.
 
 The tab title shows its tenant and its database. `Select Top 100 Rows` and `Search Objects` open on the tenant of the object you picked: they fill an untouched (empty) tab, or open a new one if the current tab already holds a query — they never overwrite what you are writing, and never move it to another tenant. The query history is shared.
@@ -142,11 +154,12 @@ This is a guard against a slip, **not a permission system**: it reads the query 
 
 ## 5. Results
 
-- Each query activity of the pipeline run produces a result table (normally one).
-- **Sort** by clicking a column header (ascending → descending → none). **Filter** with the box under each header (case-insensitive substring; all filters combine).
-- The header shows the row count (`filtered / total` while filtering).
+- Each query activity of the pipeline run produces a result table (normally one; with several, each has its own name, **Copy** and **Export CSV**).
+- **Sort** by clicking a column header (ascending → descending → none).
+- **Filter** with the *Filter rows…* box: a row stays if every word you type appears in one of its cells (case-insensitive).
+- **Copy** puts the rows currently shown on the clipboard, with their headers, tab-separated — they paste into a spreadsheet as cells.
 - **Export CSV** saves the rows **currently shown** (after filter and sort) through a save dialog. Cells starting with `=`, `+`, `-` or `@` are prefixed with a quote so spreadsheets don't interpret them as formulas.
-- `NULL` values are shown dimmed.
+- The bottom line gives the row and column count (`12 of 340 rows` while filtering). `NULL` values are shown dimmed, numeric columns are right-aligned.
 
 Above the table, a coloured **banner** appears only when something deserves attention:
 
@@ -157,7 +170,7 @@ Above the table, a coloured **banner** appears only when something deserves atte
 | Different connection / database than selected | The run did not use what you picked. |
 | Converted to text | Some columns were cast automatically, see below. |
 
-Errors are shown in a red box with a category (SQL error, connection/gateway, permission, timeout…) and a hint. The raw message is always included.
+When a query fails, the results area shows the error instead: for a SQL error, SQL Server's own sentence and error number; otherwise the category (connection/gateway, permission, timeout…) with a hint. **Copy error** and **Show logs** are next to it, and the full message from Fabric is under *Raw message from Fabric*.
 
 ## 6. Unsupported column types
 
@@ -192,7 +205,7 @@ Limits of the automatic rewrite: a query that can modify data or schema is never
 
 ## 8. Settings reference
 
-Settings live in **User Settings** (the sensitive ones cannot be overridden by a workspace's `.vscode/settings.json`). Open them with the ⚙ button in the panel or search for `gatepulse`.
+Settings live in **User Settings** (the sensitive ones cannot be overridden by a workspace's `.vscode/settings.json`). Open them with **⋯ → Settings** in a query tab, or search for `gatepulse`.
 
 ### Tenants — `gatepulse.tenants`
 
@@ -285,6 +298,6 @@ Shortcuts in the editor: `Ctrl+Enter` run (the selection if there is one, otherw
 | Result truncated at 5,000 rows | Add `TOP` or `WHERE`. |
 | *Result too large* | Select fewer columns or fewer rows. |
 | *Connection / gateway error* | Check the connection's credentials and gateway status in Fabric. |
-| A query seems to hang | The job is queued in Fabric; it is cancelled after `gatepulse.timeoutMs`. Use **Cancel** to stop earlier. |
+| A query seems to hang | The job is queued in Fabric; it is cancelled after `gatepulse.timeoutMs`. Use **Stop** to stop earlier. |
 | Autocomplete is empty | Connection and database must be set; the first fetch takes a few seconds. Use **Refresh Schema Tree** if the schema changed. |
 | Something unexpected | Open **Show Logs**, then check the JSONL log in the log directory (its path is printed when the session starts). |

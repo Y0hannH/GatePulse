@@ -2,6 +2,20 @@
 
 All notable changes to GatePulse are documented here.
 
+## [1.4.0] - 2026-12-16
+
+### Changed
+- New layout for the query tab:
+  - one toolbar row that reads as a sentence: **Run** on environment, tenant, connection, database.
+    Guide, logs, settings and the refresh actions moved to a **⋯** menu;
+  - editor and results share the height of the tab, with a handle to resize the editor;
+  - **Results** and **History** are two tabs. History has a search box and is grouped by day;
+  - one **Filter rows** box replaces the filter under each column. Results get row numbers,
+    right-aligned numeric columns and a **Copy** button;
+  - while a query runs, **Run** becomes **Stop**, the steps of the run are shown, and the previous
+    result stays on screen, dimmed;
+  - a SQL error shows SQL Server's own message first, with the raw Fabric message folded under it.
+
 ## [1.3.0] - 2026-12-16
 
 ### Added
