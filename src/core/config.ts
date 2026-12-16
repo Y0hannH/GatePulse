@@ -50,6 +50,9 @@ export interface TenantEntry {
   connectionGuid?: string;
   /** Optional pre-fill for the panel. */
   databaseName?: string;
+  /** Optional free label shown as a badge next to Run (PROD, RECETTE, DEV...). One starting with
+   *  "prod" also turns on the confirmation before a query that writes (sqlGuard.ts). */
+  environment?: string;
   /** Legacy (first manual-database version): extras of the default connection. Still honoured;
    *  new ones are written under `connections[].extraDatabases`. */
   extraDatabases?: string[];
@@ -253,6 +256,8 @@ export function checkTenants(tenants: TenantEntry[]): string[] {
       if (!t[key]) problems.push(`Tenant "${label}": "${key}" is not set`);
       else if (!isGuid(t[key])) problems.push(`Tenant "${label}": "${key}" is not a GUID: ${t[key]}`);
     }
+    if (t.environment !== undefined && typeof t.environment !== 'string')
+      problems.push(`Tenant "${label}": "environment" must be text, e.g. "PROD"`);
     for (const key of ['clientId', 'pipelineId', 'connectionGuid'] as const) {
       const v = t[key];
       if (v && !isGuid(v)) problems.push(`Tenant "${label}": "${key}" is not a GUID: ${v}`);

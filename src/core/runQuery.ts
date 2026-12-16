@@ -5,6 +5,7 @@ import { GatePulseError } from './errors';
 import type { CheckStatus, ValidationCheck, ValidationPoint } from './logger';
 import type { ExecuteOptions, QueryParams } from './pipelineRunner';
 import type { ScenarioContext, ScenarioReport } from './scenarios';
+import { findWriteOperations } from './sqlGuard';
 
 const SEVERITY: CheckStatus[] = ['INFO', 'PASS', 'WARN', 'UNVERIFIED', 'FAIL'];
 
@@ -45,7 +46,14 @@ export async function runSingle(
       runLabel: `single-${randomUUID().slice(0, 6)}`,
     });
   let run = await execute(params);
-  if (!run.succeeded && run.error?.kind === 'unsupportedType' && options.autoConvertUnsupportedTypes) {
+  // Never for a batch that can write: the rewrite keeps the rest of the text, so re-running
+  // `SELECT * FROM t; DELETE FROM x` would send the DELETE a second time.
+  if (
+    !run.succeeded &&
+    run.error?.kind === 'unsupportedType' &&
+    options.autoConvertUnsupportedTypes &&
+    findWriteOperations(params.query).length === 0
+  ) {
     // The Lookup/Script transfer engine can't move some column types (binary, xml, spatial...).
     // Rather than make the user hand-edit the SELECT, describe the result set, cast those columns
     // to text and run once more — the conversion is announced in the result, never silent.

@@ -23,6 +23,7 @@ import {
 import type { ScenarioContext } from '../core/scenarios';
 import type { Session } from '../core/session';
 import { createSession } from '../core/session';
+import { SessionPool, unknownTenant } from '../core/sessionPool';
 import type { PanelServices } from './panel';
 import { SqlPanel } from './panel';
 import type {
@@ -137,26 +138,20 @@ async function updateConnectionExtras(
   });
 }
 
-const ACTIVE_TENANT_KEY = 'gatepulse.activeTenantAlias';
+/** The tenant of the query tab the user was last in. It only decides where a *new* tab opens and
+ *  which tenant a command without a tab acts on: every open tab keeps its own tenant. */
+const DEFAULT_TENANT_KEY = 'gatepulse.activeTenantAlias';
 const EMPTY_TENANT: TenantEntry = { alias: '', tenantId: '', workspaceId: '' };
 
-/** globalState, not workspaceState — the active tenant must survive with no folder open (V1-SCOPE.md §2). */
-function getActiveTenant(context: vscode.ExtensionContext, tenants: TenantEntry[]): TenantEntry {
-  const activeAlias = context.globalState.get<string>(ACTIVE_TENANT_KEY);
-  return tenants.find((t) => t.alias === activeAlias) ?? tenants[0] ?? EMPTY_TENANT;
+/** globalState, not workspaceState — it must survive with no folder open (V1-SCOPE.md §2). */
+function getDefaultTenant(context: vscode.ExtensionContext, tenants: TenantEntry[]): TenantEntry {
+  const alias = context.globalState.get<string>(DEFAULT_TENANT_KEY);
+  return tenants.find((t) => t.alias === alias) ?? tenants[0] ?? EMPTY_TENANT;
 }
 
-/** Merges a patch into the active tenant's `gatepulse.tenants` entry — Global scope, never Workspace
+/** Merges a patch into one tenant's `gatepulse.tenants` entry — Global scope, never Workspace
  *  (V1-SCOPE.md §2/§3). Writes back over readRawTenants(), not readTenants(): any other malformed
  *  entry in the array is passed through untouched instead of being dropped by the round-trip. */
-async function updateActiveTenant(
-  context: vscode.ExtensionContext,
-  patch: Partial<Omit<TenantEntry, 'alias' | 'tenantId' | 'workspaceId'>>,
-): Promise<void> {
-  await updateTenant(getActiveTenant(context, readTenants()).alias, patch);
-}
-
-/** Same as updateActiveTenant, for any tenant by alias (sidebar actions on a non-active tenant). */
 async function updateTenant(
   alias: string,
   patch: Partial<Omit<TenantEntry, 'alias' | 'tenantId' | 'workspaceId'>>,
@@ -169,14 +164,34 @@ async function updateTenant(
     .update('tenants', updated, vscode.ConfigurationTarget.Global);
 }
 
+/** Asks for a tenant's environment label. '' = remove the badge, undefined = the user backed out. */
+async function pickEnvironment(tenant: TenantEntry): Promise<string | undefined> {
+  const CUSTOM = 'custom';
+  const items = [
+    { label: 'PROD', description: 'Red badge, and a confirmation before any query that writes', value: 'PROD' },
+    { label: 'RECETTE', description: 'Badge only', value: 'RECETTE' },
+    { label: 'DEV', description: 'Badge only', value: 'DEV' },
+    { label: '$(edit) Other…', description: 'Type your own label (one starting with "prod" asks before writes)', value: CUSTOM },
+    ...(tenant.environment ? [{ label: '$(close) No badge', description: 'Remove the environment', value: '' }] : []),
+  ];
+  const picked = await vscode.window.showQuickPick(items, {
+    placeHolder: `GatePulse: environment of "${tenant.alias}"${tenant.environment ? ` (now ${tenant.environment})` : ''}`,
+  });
+  if (!picked) return undefined;
+  if (picked.value !== CUSTOM) return picked.value;
+  const typed = await vscode.window.showInputBox({
+    prompt: `GatePulse: environment label for "${tenant.alias}"`,
+    placeHolder: 'UAT',
+    value: tenant.environment,
+    ignoreFocusOut: true,
+    validateInput: (v) => (v.trim() ? (v.trim().length > 24 ? 'Keep it short: it is shown as a badge' : null) : 'Label required'),
+  });
+  return typed?.trim() || undefined;
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const channel = vscode.window.createOutputChannel('GatePulse');
   context.subscriptions.push(channel);
-  let session: Session | undefined;
-  // Resolved once per session (in memory only) — invalidated on tenant switch, same as `session`
-  // itself, since the token used to call /v1/connections is the active tenant's (V1-SCOPE.md §3).
-  let cachedConnections: FabricConnection[] | undefined;
-
   const authUi: AuthUi = {
     showDeviceCode(info) {
       channel.appendLine(info.message);
@@ -194,18 +209,19 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   };
 
-  const getSession = (): Session => {
-    if (!session) {
-      const tenant = getActiveTenant(context, readTenants());
-      const cfg = buildConfigForTenant(readGlobalConfig(), tenant);
-      const configuredLogDir = vscode.workspace
-        .getConfiguration('gatepulse')
-        .get<string>('logDirectory')
-        ?.trim();
-      const logDir = configuredLogDir || path.join(context.globalStorageUri.fsPath, 'logs');
-      session = createSession({
+  const logDirectory = (): string =>
+    vscode.workspace.getConfiguration('gatepulse').get<string>('logDirectory')?.trim() ||
+    path.join(context.globalStorageUri.fsPath, 'logs');
+
+  // One session per tenant, rebuilt only when what it was built from changes — see SessionPool.
+  const sessions = new SessionPool<Session>({
+    getTenants: readTenants,
+    configFor: (tenant) => buildConfigForTenant(readGlobalConfig(), tenant),
+    extraKey: logDirectory,
+    create: (tenant, cfg) => {
+      const session = createSession({
         cfg,
-        logDir,
+        logDir: logDirectory(),
         authUi,
         sinks: [new OutputChannelSink(channel)],
       });
@@ -215,11 +231,18 @@ export function activate(context: vscode.ExtensionContext): void {
         pipelineId: cfg.pipelineId,
         parameterPayloadFormat: cfg.parameterPayloadFormat,
       });
-    }
-    return session;
-  };
+      return session;
+    },
+  });
+  const getSession = (alias: string): Session => sessions.get(alias);
 
-  const getActiveTenantAlias = (): string => getActiveTenant(context, readTenants()).alias;
+  const getDefaultTenantAlias = (): string => getDefaultTenant(context, readTenants()).alias;
+  const setDefaultTenantAlias = (alias: string): void => {
+    if (!alias || alias === context.globalState.get<string>(DEFAULT_TENANT_KEY)) return;
+    void context.globalState.update(DEFAULT_TENANT_KEY, alias).then(() => tenantTree.refresh());
+  };
+  /** For a command that is not attached to anything: the tenant of the tab the user is in. */
+  const currentTenantAlias = (): string => SqlPanel.current?.tenantAlias || getDefaultTenantAlias();
 
   // Schema-metadata caches, shared by the panel (database picker + editor autocomplete) and the
   // sidebar tree — whichever surface asks first fetches, the other reuses it (no reason to run the
@@ -250,23 +273,6 @@ export function activate(context: vscode.ExtensionContext): void {
     } satisfies PersistedSchemaCache);
   };
 
-  /** Invalidates the cached session (tenant or settings changed) and refreshes the panel/tree if
-   *  open. Deliberately does NOT touch databaseCache/schemaCache/columnsCache: those are keyed by
-   *  connectionGuid, not by tenant, so they stay valid across a tenant switch — only "GatePulse:
-   *  Refresh Schema Tree" or disabling gatepulse.cacheSchemaMetadata clears them. */
-  const invalidateSession = (): void => {
-    session = undefined; // rebuilt lazily; tokens are in memory, so sign-in happens again
-    cachedConnections = undefined;
-    SqlPanel.refreshAllDefaults();
-    tenantTree.refresh();
-  };
-
-  /** Shared by the command palette entry, the panel's own tenant dropdown, and the sidebar tree. */
-  const switchToTenant = async (alias: string): Promise<void> => {
-    await context.globalState.update(ACTIVE_TENANT_KEY, alias);
-    invalidateSession();
-  };
-
   // guid -> display name, remembered across restarts (and across tenants: the dropdown/tree show the
   // default connection's name for tenants that aren't the active one, whose token can't list it now).
   const connectionNames: Record<string, string> = {
@@ -286,41 +292,41 @@ export function activate(context: vscode.ExtensionContext): void {
     if (changed) void context.globalState.update(CONNECTION_NAMES_KEY, connectionNames);
   };
 
-  /** Listed databases + the ones the user added by hand under this connection of the active tenant. */
-  const withExtraDatabases = (names: string[], connectionGuid: string): string[] => {
-    const tenant = getActiveTenant(context, readTenants());
+  /** Listed databases + the ones the user added by hand under this connection of that tenant. */
+  const withExtraDatabases = (alias: string, names: string[], connectionGuid: string): string[] => {
+    const tenant = readTenants().find((t) => t.alias === alias);
     const extras =
-      tenantConnections(tenant).find((c) => c.id.toLowerCase() === connectionGuid.toLowerCase())
-        ?.extraDatabases ?? [];
+      (tenant ? tenantConnections(tenant) : []).find(
+        (c) => c.id.toLowerCase() === connectionGuid.toLowerCase(),
+      )?.extraDatabases ?? [];
     const seen = new Set(names.map((n) => n.toLowerCase()));
     return [...names, ...extras.filter((e) => !seen.has(e.toLowerCase()))].sort((a, b) =>
       a.localeCompare(b, undefined, { sensitivity: 'base' }),
     );
   };
 
+  // Per tenant, and tied to the session that listed them: a rebuilt session lists again.
+  const connectionCache = new Map<string, { session: Session; items: FabricConnection[] }>();
+
   /** Never throws: a listing failure degrades to "no connections found", never blocks manual entry. */
-  const getConnections = async (force = false): Promise<FabricConnection[]> => {
-    if (force) cachedConnections = undefined;
-    if (cachedConnections) return cachedConnections;
-    const s = getSession();
+  const getConnections = async (alias: string, force = false): Promise<FabricConnection[]> => {
+    let s: Session;
     try {
-      cachedConnections = (await s.client.listConnections()).filter(isSupportedSqlConnection);
-      rememberConnectionNames(cachedConnections);
-    } catch (err) {
-      s.logger.warn(
-        'connections.listFailed',
-        `Could not list Fabric connections: ${(err as Error).message}`,
-      );
+      s = getSession(alias);
+    } catch {
       return [];
     }
-    return cachedConnections;
-  };
-
-  // Expanding a tenant's node in the sidebar tree makes it the active tenant first — GatePulse has
-  // one active tenant at a time (V1-SCOPE.md §2), so "browse this tenant's schema" and "this is the
-  // tenant I'm working with" are the same action already used by clicking its row.
-  const ensureActiveTenantForTree = async (alias: string): Promise<void> => {
-    if (alias !== getActiveTenantAlias()) await switchToTenant(alias);
+    const cached = connectionCache.get(alias);
+    if (!force && cached?.session === s) return cached.items;
+    try {
+      const items = (await s.client.listConnections()).filter(isSupportedSqlConnection);
+      rememberConnectionNames(items);
+      connectionCache.set(alias, { session: s, items });
+      return items;
+    } catch (err) {
+      s.logger.warn('connections.listFailed', `Could not list Fabric connections: ${(err as Error).message}`);
+      return [];
+    }
   };
 
   // In-flight dedup for the three discovery calls below: the panel and the sidebar tree can both
@@ -333,99 +339,107 @@ export function activate(context: vscode.ExtensionContext): void {
   const columnsInFlight = new Map<string, Promise<ColumnInfo[]>>();
 
   const getDatabases = async (
+    alias: string,
     connectionGuid: string,
     databaseNameHint: string,
     force: boolean,
   ): Promise<string[]> => {
+    const flight = `${alias}\n${connectionGuid}`;
     if (!force) {
       const cached = databaseCache.get(connectionGuid);
       if (cached) return cached;
-      const pending = databasesInFlight.get(connectionGuid);
+      const pending = databasesInFlight.get(flight);
       if (pending) return pending;
     }
     const promise = (async () => {
-      const s = getSession();
+      const s = getSession(alias);
       await ensurePipelineResolved(s);
       const names = await listDatabases(scenarioContext(s), connectionGuid, databaseNameHint);
       databaseCache.set(connectionGuid, names);
       persistSchemaCaches();
       return names;
     })();
-    databasesInFlight.set(connectionGuid, promise);
+    databasesInFlight.set(flight, promise);
     try {
       return await promise;
     } finally {
-      if (databasesInFlight.get(connectionGuid) === promise) databasesInFlight.delete(connectionGuid);
+      if (databasesInFlight.get(flight) === promise) databasesInFlight.delete(flight);
     }
   };
 
   const getSchemaObjects = async (
+    alias: string,
     connectionGuid: string,
     databaseName: string,
   ): Promise<SchemaObject[]> => {
     const key = `${connectionGuid}:${databaseName}`;
+    const flight = `${alias}\n${key}`;
     const cached = schemaCache.get(key);
     if (cached) return cached;
-    const pending = schemaObjectsInFlight.get(key);
+    const pending = schemaObjectsInFlight.get(flight);
     if (pending) return pending;
     const promise = (async () => {
-      const s = getSession();
+      const s = getSession(alias);
       await ensurePipelineResolved(s);
       const objects = await listSchemaObjects(scenarioContext(s), connectionGuid, databaseName);
       schemaCache.set(key, objects);
       persistSchemaCaches();
       return objects;
     })();
-    schemaObjectsInFlight.set(key, promise);
+    schemaObjectsInFlight.set(flight, promise);
     try {
       return await promise;
     } finally {
-      if (schemaObjectsInFlight.get(key) === promise) schemaObjectsInFlight.delete(key);
+      if (schemaObjectsInFlight.get(flight) === promise) schemaObjectsInFlight.delete(flight);
     }
   };
 
   const getColumns = async (
+    alias: string,
     connectionGuid: string,
     databaseName: string,
     schema: string,
     table: string,
   ): Promise<ColumnInfo[]> => {
     const key = `${connectionGuid}:${databaseName}:${schema}:${table}`;
+    const flight = `${alias}\n${key}`;
     const cached = columnsCache.get(key);
     if (cached) return cached;
-    const pending = columnsInFlight.get(key);
+    const pending = columnsInFlight.get(flight);
     if (pending) return pending;
     const promise = (async () => {
-      const s = getSession();
+      const s = getSession(alias);
       await ensurePipelineResolved(s);
       const columns = await listColumns(scenarioContext(s), connectionGuid, databaseName, schema, table);
       columnsCache.set(key, columns);
       persistSchemaCaches();
       return columns;
     })();
-    columnsInFlight.set(key, promise);
+    columnsInFlight.set(flight, promise);
     try {
       return await promise;
     } finally {
-      if (columnsInFlight.get(key) === promise) columnsInFlight.delete(key);
+      if (columnsInFlight.get(flight) === promise) columnsInFlight.delete(flight);
     }
   };
 
   const parametersInFlight = new Map<string, Promise<ParameterInfo[]>>();
 
   const getParameters = async (
+    alias: string,
     connectionGuid: string,
     databaseName: string,
     schema: string,
     routine: string,
   ): Promise<ParameterInfo[]> => {
     const key = `${connectionGuid}:${databaseName}:${schema}:${routine}`;
+    const flight = `${alias}\n${key}`;
     const cached = parametersCache.get(key);
     if (cached) return cached;
-    const pending = parametersInFlight.get(key);
+    const pending = parametersInFlight.get(flight);
     if (pending) return pending;
     const promise = (async () => {
-      const s = getSession();
+      const s = getSession(alias);
       await ensurePipelineResolved(s);
       const parameters = await listRoutineParameters(
         scenarioContext(s),
@@ -437,21 +451,22 @@ export function activate(context: vscode.ExtensionContext): void {
       parametersCache.set(key, parameters);
       return parameters;
     })();
-    parametersInFlight.set(key, promise);
+    parametersInFlight.set(flight, promise);
     try {
       return await promise;
     } finally {
-      if (parametersInFlight.get(key) === promise) parametersInFlight.delete(key);
+      if (parametersInFlight.get(flight) === promise) parametersInFlight.delete(flight);
     }
   };
 
   const panelServices: PanelServices = {
     getSession,
     getTenants: readTenants,
-    getActiveTenantAlias,
+    getDefaultTenantAlias,
+    setDefaultTenantAlias,
     ensurePipelineResolved,
-    getDatabases: async (connectionGuid, hint, force) =>
-      withExtraDatabases(await getDatabases(connectionGuid, hint, force), connectionGuid),
+    getDatabases: async (alias, connectionGuid, hint, force) =>
+      withExtraDatabases(alias, await getDatabases(alias, connectionGuid, hint, force), connectionGuid),
     getSchemaObjects,
     getColumns,
     getConnections,
@@ -460,11 +475,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const tenantTree = new TenantTreeProvider(
     readTenants,
-    getActiveTenantAlias,
+    getDefaultTenantAlias,
     getConnectionName,
-    async () => void (await getConnections()),
-    ensureActiveTenantForTree,
-    (connectionGuid) => getDatabases(connectionGuid, '', false),
+    async (alias) => void (await getConnections(alias)),
+    (alias, connectionGuid) => getDatabases(alias, connectionGuid, '', false),
     getSchemaObjects,
     getColumns,
     getParameters,
@@ -478,13 +492,14 @@ export function activate(context: vscode.ExtensionContext): void {
    *  those are cast to text, so the query just works instead of failing on its first run. Falls back
    *  to `*` if the column list can't be fetched at all (metadata is never a precondition to querying). */
   const buildTableQuery = async (
+    alias: string,
     connectionGuid: string,
     databaseName: string,
     schema: string,
     table: string,
   ): Promise<string> => {
     try {
-      const columns = await getColumns(connectionGuid, databaseName, schema, table);
+      const columns = await getColumns(alias, connectionGuid, databaseName, schema, table);
       const items = columns.map((c) => {
         const id = sqlIdentifier(c.name);
         const expr = convertedColumnExpression(id, c.dataType);
@@ -510,34 +525,32 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const selectTop100For = async (t: ObjectTarget): Promise<void> => {
     const { tenantAlias, connectionGuid, databaseName, schemaName, name } = t;
-    if (tenantAlias !== getActiveTenantAlias()) await switchToTenant(tenantAlias);
     // An untouched tab is reused; one with a query in it is left alone and a new tab is opened.
-    const panel = SqlPanel.forNewQuery(context, panelServices, channel);
     // Immediate `*` first — the exclusion check is itself a real query and can take a few seconds;
     // no reason to leave the panel empty that whole time when a plain SELECT * works right away.
-    // Silently upgraded to an explicit column list moments later if one needs excluding.
-    panel.prefillQuery(
+    const query = `SELECT TOP 100 * FROM ${sqlIdentifier(schemaName)}.${sqlIdentifier(name)}`;
+    const panel = SqlPanel.openQuery(context, panelServices, channel, {
+      tenantAlias,
       connectionGuid,
       databaseName,
-      `SELECT TOP 100 * FROM ${sqlIdentifier(schemaName)}.${sqlIdentifier(name)}`,
-    );
-    const refined = await buildTableQuery(connectionGuid, databaseName, schemaName, name);
-    panel.prefillQuery(connectionGuid, databaseName, refined);
+      query,
+    });
+    // Silently upgraded to an explicit column list moments later if one needs excluding — unless
+    // the tab has moved on by then (query edited, or another target picked).
+    const refined = await buildTableQuery(tenantAlias, connectionGuid, databaseName, schemaName, name);
+    if (refined !== query) panel.refineQuery(query, refined);
   };
 
-  /** "New Query": a new tab on one database, empty editor. From the palette (no database given) it
-   *  opens on the active tenant's defaults. */
-  const newQueryFor = async (
+  /** "New Query": always a new tab, empty editor. From the palette (no database given) it opens on
+   *  the default tenant. */
+  const newQueryFor = (
     target?: { tenantAlias: string; connectionGuid: string; databaseName: string },
-  ): Promise<void> => {
-    if (target && target.tenantAlias !== getActiveTenantAlias()) await switchToTenant(target.tenantAlias);
-    const panel = SqlPanel.create(context, panelServices, channel);
-    if (target) panel.prefillQuery(target.connectionGuid, target.databaseName, '');
+  ): void => {
+    SqlPanel.create(context, panelServices, channel, target && { ...target, query: '' });
   };
 
   const scriptCreateFor = async (t: ObjectTarget, kind: ScriptableKind): Promise<void> => {
     const { tenantAlias, connectionGuid, databaseName, schemaName, name } = t;
-    if (tenantAlias !== getActiveTenantAlias()) await switchToTenant(tenantAlias);
     try {
       const script = await vscode.window.withProgress(
         {
@@ -545,7 +558,7 @@ export function activate(context: vscode.ExtensionContext): void {
           title: `GatePulse: scripting ${sqlIdentifier(schemaName)}.${sqlIdentifier(name)}…`,
         },
         async () => {
-          const s = getSession();
+          const s = getSession(tenantAlias);
           await ensurePipelineResolved(s);
           return getCreateScript(scenarioContext(s), connectionGuid, databaseName, schemaName, name, kind);
         },
@@ -554,7 +567,7 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.window.showTextDocument(doc, { preview: false });
     } catch (err) {
       const error = serializeError(err);
-      getSession().logger.warn('scriptCreate.failed', `[${error.kind}] ${error.message}`);
+      channel.appendLine(`scriptCreate.failed — [${error.kind}] ${error.message}`);
       void vscode.window.showErrorMessage(`GatePulse: could not script the ${kind} — ${error.message}`);
     }
   };
@@ -583,7 +596,6 @@ export function activate(context: vscode.ExtensionContext): void {
         : 'schemaName' in item
           ? item.schemaName
           : databaseName;
-    if (tenantAlias !== getActiveTenantAlias()) await switchToTenant(tenantAlias);
     const key = `${connectionGuid}:${databaseName}`;
     const inScope = (o: SchemaObject): boolean =>
       (scope?.schema === undefined || o.schema === scope.schema) &&
@@ -595,7 +607,7 @@ export function activate(context: vscode.ExtensionContext): void {
           title: `GatePulse: refreshing ${label}…`,
         },
         async () => {
-          const s = getSession();
+          const s = getSession(tenantAlias);
           await ensurePipelineResolved(s);
           const fresh = await listSchemaObjects(scenarioContext(s), connectionGuid, databaseName, scope);
           const old = schemaCache.get(key);
@@ -612,7 +624,7 @@ export function activate(context: vscode.ExtensionContext): void {
       );
     } catch (err) {
       const error = serializeError(err);
-      getSession().logger.warn('refreshObjects.failed', `[${error.kind}] ${error.message}`);
+      channel.appendLine(`refreshObjects.failed — [${error.kind}] ${error.message}`);
       void vscode.window.showErrorMessage(`GatePulse: could not refresh ${label} — ${error.message}`);
       return;
     }
@@ -648,8 +660,9 @@ export function activate(context: vscode.ExtensionContext): void {
   const searchObjects = async (item?: DatabaseTreeItem): Promise<void> => {
     let db: { tenantAlias: string; connectionGuid: string; databaseName: string } | undefined = item;
     if (!db) {
-      // Palette / title bar: offer the databases of the active tenant whose objects are already loaded.
-      const tenant = getActiveTenant(context, readTenants());
+      // Palette / title bar: offer the loaded databases of the tenant of the tab the user is in.
+      const alias = currentTenantAlias();
+      const tenant = readTenants().find((t) => t.alias === alias) ?? EMPTY_TENANT;
       const guids = new Set(tenantConnections(tenant).map((c) => c.id.toLowerCase()));
       const loaded = [...schemaCache.keys()]
         .map((key) => {
@@ -679,7 +692,6 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!picked) return;
       db = { tenantAlias: tenant.alias, ...picked };
     }
-    if (db.tenantAlias !== getActiveTenantAlias()) await switchToTenant(db.tenantAlias);
     const { tenantAlias, connectionGuid, databaseName } = db;
     let objects: SchemaObject[];
     try {
@@ -688,7 +700,7 @@ export function activate(context: vscode.ExtensionContext): void {
           location: vscode.ProgressLocation.Window,
           title: `GatePulse: loading the objects of ${databaseName}…`,
         },
-        () => getSchemaObjects(connectionGuid, databaseName),
+        () => getSchemaObjects(tenantAlias, connectionGuid, databaseName),
       );
     } catch (err) {
       void vscode.window.showErrorMessage(
@@ -750,7 +762,10 @@ export function activate(context: vscode.ExtensionContext): void {
         else void context.globalState.update(CACHE_STORAGE_KEY, undefined);
       }
       if (!e.affectsConfiguration('gatepulse')) return;
-      invalidateSession();
+      // Sessions rebuild themselves if they need to (SessionPool); open tabs keep their tenant,
+      // connection and database, and only re-read what is displayed around them.
+      SqlPanel.refreshAllDefaults();
+      tenantTree.refresh();
     }),
     vscode.commands.registerCommand('gatepulse.openPanel', () =>
       SqlPanel.show(context, panelServices, channel),
@@ -758,9 +773,8 @@ export function activate(context: vscode.ExtensionContext): void {
     // Icon on a database row, the panel's "new tab" button, or the palette: always a new tab.
     vscode.commands.registerCommand('gatepulse.newQuery', (item?: DatabaseTreeItem) => newQueryFor(item)),
     // Sidebar tree row click: one step from "pick a tenant" to "query it", no palette involved.
-    vscode.commands.registerCommand('gatepulse.openTenant', async (alias: string) => {
-      if (alias !== getActiveTenantAlias()) await switchToTenant(alias);
-      SqlPanel.show(context, panelServices, channel);
+    vscode.commands.registerCommand('gatepulse.openTenant', (alias: string) => {
+      SqlPanel.openTenant(context, panelServices, channel, alias);
     }),
     // Right-click on a table/view in the tree — deliberately NOT a plain-click side effect anymore:
     // that used to overwrite whatever the user was typing in the editor the moment they clicked a
@@ -804,14 +818,14 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     // "+" on a tenant row: attach another connection to browse under it.
     vscode.commands.registerCommand('gatepulse.addConnection', async (item?: { tenant: TenantEntry }) => {
-      const tenant = item?.tenant ?? getActiveTenant(context, readTenants());
+      const alias = item?.tenant.alias ?? currentTenantAlias();
+      const tenant = readTenants().find((t) => t.alias === alias) ?? EMPTY_TENANT;
       if (!tenant.alias) {
         void vscode.window.showWarningMessage('GatePulse: add a tenant first.');
         return;
       }
-      if (tenant.alias !== getActiveTenantAlias()) await switchToTenant(tenant.alias);
       const already = new Set(tenantConnections(tenant).map((c) => c.id.toLowerCase()));
-      const listed = (await getConnections()).filter((c) => !already.has(c.id.toLowerCase()));
+      const listed = (await getConnections(tenant.alias)).filter((c) => !already.has(c.id.toLowerCase()));
       const MANUAL = 'manual';
       const picked = await vscode.window.showQuickPick(
         [
@@ -865,7 +879,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // "+" on a connection row: databases `sys.databases` does not list for this login (queryable all
     // the same) are added by hand, under that connection.
     vscode.commands.registerCommand('gatepulse.addDatabase', async (item?: ConnectionTreeItem) => {
-      const tenant = readTenants().find((t) => t.alias === (item?.tenantAlias ?? getActiveTenantAlias()));
+      const tenant = readTenants().find((t) => t.alias === (item?.tenantAlias ?? currentTenantAlias()));
       const connection =
         tenant &&
         tenantConnections(tenant).find((c) =>
@@ -902,19 +916,15 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.Uri.joinPath(context.extensionUri, 'media', 'guide.md'),
       ),
     ),
-    vscode.commands.registerCommand('gatepulse.signOut', async () => {
-      await getSession().auth.signOut();
+    vscode.commands.registerCommand('gatepulse.signOut', () => {
+      for (const s of sessions.all()) s.auth.signOut();
       void vscode.window.showInformationMessage(
         'GatePulse: signed out — the next run will ask you to sign in again.',
       );
     }),
-    // alias: passed directly by the panel's own tenant dropdown; omitted from the command palette,
-    // which falls back to a QuickPick (V1-SCOPE.md §4.C).
-    vscode.commands.registerCommand('gatepulse.switchTenant', async (alias?: string) => {
-      if (alias) {
-        await switchToTenant(alias);
-        return;
-      }
+    // Changes the tenant of the query tab the user is in (the panel's own dropdown does the same
+    // for its tab), and where the next new tab opens. Other tabs are not touched.
+    vscode.commands.registerCommand('gatepulse.switchTenant', async () => {
       const tenants = readTenants();
       if (tenants.length === 0) {
         void vscode.window.showWarningMessage(
@@ -923,12 +933,36 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       const picked = await vscode.window.showQuickPick(
-        tenants.map((t) => ({ label: t.alias, description: t.tenantId, tenant: t })),
-        { placeHolder: 'GatePulse: choose the active tenant' },
+        tenants.map((t) => ({ label: t.alias, description: t.environment, detail: t.tenantId, tenant: t })),
+        {
+          placeHolder: SqlPanel.current
+            ? 'GatePulse: tenant for the current query tab'
+            : 'GatePulse: tenant for new query tabs',
+        },
       );
       if (!picked) return;
-      await switchToTenant(picked.tenant.alias);
+      setDefaultTenantAlias(picked.tenant.alias);
+      SqlPanel.current?.changeTenant(picked.tenant.alias);
     }),
+    vscode.commands.registerCommand(
+      'gatepulse.setTenantEnvironment',
+      async (item?: string | { tenant: TenantEntry }) => {
+        const tenants = readTenants();
+        let alias = typeof item === 'string' ? item : item?.tenant.alias;
+        if (!alias) {
+          const picked = await vscode.window.showQuickPick(
+            tenants.map((t) => ({ label: t.alias, description: t.environment, alias: t.alias })),
+            { placeHolder: 'GatePulse: set the environment of which tenant?' },
+          );
+          alias = picked?.alias;
+        }
+        const tenant = tenants.find((t) => t.alias === alias);
+        if (!tenant) return;
+        const environment = await pickEnvironment(tenant);
+        if (environment === undefined) return;
+        await updateTenant(tenant.alias, { environment: environment || undefined });
+      },
+    ),
     vscode.commands.registerCommand('gatepulse.addTenant', async () => {
       // Raw, not readTenants(): the duplicate-alias check should also catch a malformed entry that
       // already has this alias, and the write-back below must preserve every existing entry as-is
@@ -976,11 +1010,17 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.workspace
         .getConfiguration('gatepulse')
         .update('tenants', [...existingRaw, { alias, tenantId, workspaceId }], vscode.ConfigurationTarget.Global);
-      await context.globalState.update(ACTIVE_TENANT_KEY, alias);
-      invalidateSession();
+      setDefaultTenantAlias(alias);
+      // An untouched tab moves to the new tenant; a tab with a query in it stays where it is.
+      if (SqlPanel.current?.isReusable) SqlPanel.current.changeTenant(alias);
     }),
     vscode.commands.registerCommand('gatepulse.pickConnection', async () => {
-      const connections = await getConnections();
+      const alias = currentTenantAlias();
+      if (!alias) {
+        void vscode.window.showWarningMessage(`GatePulse: ${unknownTenant(alias).message}`);
+        return;
+      }
+      const connections = await getConnections(alias);
       if (connections.length === 0) {
         void vscode.window.showInformationMessage(
           'GatePulse: no SQL connection found (or the list is unavailable) — enter the GUID by hand in the panel.',
@@ -995,26 +1035,22 @@ export function activate(context: vscode.ExtensionContext): void {
           detail: c.gatewayId ? `gateway ${c.gatewayId}` : c.connectivityType,
           connection: c,
         })),
-        { placeHolder: 'GatePulse: choose a SQL connection' },
+        { placeHolder: `GatePulse: choose a SQL connection for "${alias}"` },
       );
       if (!picked) return;
-      // Fills the panel field directly when it's the source of the request; clipboard copy stays
-      // useful for the command-palette entry point, where no panel field is in reach.
-      SqlPanel.current?.setConnectionGuid(picked.connection.id);
+      // The list is this tenant's: it only goes into the tab if the tab is still on that tenant.
+      if (SqlPanel.current?.tenantAlias === alias) SqlPanel.current.setConnectionGuid(picked.connection.id);
       const choice = await vscode.window.showInformationMessage(
         `GatePulse: using connection "${picked.connection.displayName}".`,
         'Save as default for this tenant',
       );
-      if (choice) {
-        await updateActiveTenant(context, { connectionGuid: picked.connection.id });
-        invalidateSession();
-      }
+      if (choice) await updateTenant(alias, { connectionGuid: picked.connection.id });
     }),
     vscode.commands.registerCommand('gatepulse.pickPipelineOverride', async () => {
-      const s = getSession();
+      const alias = currentTenantAlias();
       let items: { id: string; displayName: string; type: string }[];
       try {
-        items = await s.client.listItems('DataPipeline');
+        items = await getSession(alias).client.listItems('DataPipeline');
       } catch (err) {
         void vscode.window.showErrorMessage(
           `GatePulse: could not list the workspace's pipelines (${(err as Error).message}).`,
@@ -1027,18 +1063,17 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       const picked = await vscode.window.showQuickPick(
         items.map((i) => ({ label: i.displayName, description: i.id, item: i })),
-        { placeHolder: 'GatePulse: manual override — choose the pipeline for this tenant' },
+        { placeHolder: `GatePulse: manual override — choose the pipeline for "${alias}"` },
       );
       if (!picked) return;
-      await updateActiveTenant(context, { pipelineId: picked.item.id });
-      invalidateSession();
+      await updateTenant(alias, { pipelineId: picked.item.id });
       void vscode.window.showInformationMessage(
-        `GatePulse: pipeline "${picked.item.displayName}" set as the override for this tenant.`,
+        `GatePulse: pipeline "${picked.item.displayName}" set as the override for "${alias}".`,
       );
     }),
     vscode.commands.registerCommand('gatepulse.refreshConnections', async () => {
-      cachedConnections = undefined;
-      const connections = await getConnections();
+      const connections = await getConnections(currentTenantAlias(), true);
+      SqlPanel.refreshAllDefaults();
       void vscode.window.showInformationMessage(
         `GatePulse: ${connections.length} SQL connection(s) found.`,
       );

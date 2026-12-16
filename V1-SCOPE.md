@@ -210,6 +210,13 @@ nouvelle fonction `buildConfigForTenant(global, tenant): GatePulseConfig` fait l
 produire l'objet plat que `createSession()` attend déjà. Rayon d'impact minimal, cohérent avec le
 principe de ne pas refactorer au-delà du besoin.
 
+> **Remplacé le 2026-12-16 (1.3.0).** Le modèle « un seul tenant actif » ci-dessous n'est plus en
+> vigueur : le tenant appartient à l'onglet de requête. Une session par alias
+> (`src/core/sessionPool.ts`), `SqlPanel` porte son `tenantAlias`, et l'alias mémorisé dans
+> `globalState` ne sert plus que de tenant par défaut pour un nouvel onglet. Déplier un tenant dans
+> l'arbre ne bascule plus rien. Motif : avec plusieurs onglets, une bascule faite ailleurs changeait la
+> cible d'une requête prête à partir. Le texte qui suit est conservé comme historique de conception.
+
 **Tenant actif et bascule.** Un seul tenant actif à la fois pour le panel (pas plusieurs panels
 concurrents en V1 — question qui recoupe le point 4, non tranchée ici). Nouvelle commande
 `GatePulse: Switch Tenant` (QuickPick sur les `alias`), plus un sélecteur dans le panel lui-même.

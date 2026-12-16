@@ -7,25 +7,30 @@ import type { ColumnInfo, ParameterInfo, SchemaObject } from '../core/runQuery';
 export class TenantTreeItem extends vscode.TreeItem {
   constructor(
     public readonly tenant: TenantEntry,
-    isActive: boolean,
+    /** The tenant new query tabs open on: the one of the tab the user was last in. */
+    isDefault: boolean,
     connectionName: string | undefined,
   ) {
     // Collapsed even without a connectionGuid: expanding it is how the user discovers they need to
     // set one (via the MessageTreeItem hint in getChildren), rather than a dead end with no arrow.
     super(tenant.alias, vscode.TreeItemCollapsibleState.Collapsed);
-    // Which connection this tenant browses is the thing you most need to see at a glance.
-    this.description = connectionName ?? tenant.connectionGuid ?? 'no default connection';
+    // Which connection this tenant browses is the thing you most need to see at a glance — after
+    // whether it is production.
+    this.description = [tenant.environment, connectionName ?? tenant.connectionGuid ?? 'no default connection']
+      .filter(Boolean)
+      .join(' · ');
     this.tooltip = [
-      isActive ? 'Active tenant' : undefined,
+      isDefault ? 'New query tabs open on this tenant' : undefined,
+      tenant.environment ? `Environment: ${tenant.environment}` : undefined,
       `Tenant: ${tenant.tenantId}`,
       `Workspace: ${tenant.workspaceId}`,
       tenant.connectionGuid ? `Connection: ${connectionName ?? '?'} (${tenant.connectionGuid})` : undefined,
     ]
       .filter(Boolean)
       .join('\n');
-    this.iconPath = new vscode.ThemeIcon(isActive ? 'check' : 'circle-large-outline');
-    this.contextValue = isActive ? 'tenant-active' : 'tenant-inactive';
-    // Click = same one-step action as the sidebar's purpose: switch to this tenant and open the panel.
+    this.iconPath = new vscode.ThemeIcon(isDefault ? 'check' : 'circle-large-outline');
+    this.contextValue = isDefault ? 'tenant-active' : 'tenant-inactive';
+    // Click = a query tab on this tenant. Expanding the row only browses it.
     this.command = { command: 'gatepulse.openTenant', title: 'Open', arguments: [tenant.alias] };
   }
 }
@@ -198,19 +203,26 @@ export class TenantTreeProvider implements vscode.TreeDataProvider<GatePulseTree
 
   constructor(
     private readonly getTenants: () => TenantEntry[],
-    private readonly getActiveAlias: () => string,
+    private readonly getDefaultAlias: () => string,
     private readonly getConnectionName: (guid: string | undefined) => string | undefined,
-    private readonly ensureConnectionNames: () => Promise<void>,
-    private readonly ensureActiveTenant: (alias: string) => Promise<void>,
-    private readonly listDatabasesFor: (connectionGuid: string) => Promise<string[]>,
-    private readonly listObjectsFor: (connectionGuid: string, databaseName: string) => Promise<SchemaObject[]>,
+    // Every fetch names the tenant of the node being expanded: browsing a tenant goes through its
+    // own session and changes nothing for the open query tabs.
+    private readonly ensureConnectionNames: (alias: string) => Promise<void>,
+    private readonly listDatabasesFor: (alias: string, connectionGuid: string) => Promise<string[]>,
+    private readonly listObjectsFor: (
+      alias: string,
+      connectionGuid: string,
+      databaseName: string,
+    ) => Promise<SchemaObject[]>,
     private readonly listColumnsFor: (
+      alias: string,
       connectionGuid: string,
       databaseName: string,
       schema: string,
       table: string,
     ) => Promise<ColumnInfo[]>,
     private readonly listParametersFor: (
+      alias: string,
       connectionGuid: string,
       databaseName: string,
       schema: string,
@@ -228,9 +240,9 @@ export class TenantTreeProvider implements vscode.TreeDataProvider<GatePulseTree
 
   async getChildren(element?: GatePulseTreeItem): Promise<GatePulseTreeItem[]> {
     if (!element) {
-      const active = this.getActiveAlias();
+      const defaultAlias = this.getDefaultAlias();
       return this.getTenants().map(
-        (t) => new TenantTreeItem(t, t.alias === active, this.getConnectionName(t.connectionGuid)),
+        (t) => new TenantTreeItem(t, t.alias === defaultAlias, this.getConnectionName(t.connectionGuid)),
       );
     }
 
@@ -261,8 +273,7 @@ export class TenantTreeProvider implements vscode.TreeDataProvider<GatePulseTree
   /** Tenant children: its connections (default first), named when Fabric has told us the name. */
   private async getConnectionItems(tenant: TenantEntry): Promise<GatePulseTreeItem[]> {
     try {
-      await this.ensureActiveTenant(tenant.alias);
-      await this.ensureConnectionNames();
+      await this.ensureConnectionNames(tenant.alias);
     } catch (err) {
       return [new MessageTreeItem(`Error: ${(err as Error).message}`, 'warning')];
     }
@@ -293,7 +304,7 @@ export class TenantTreeProvider implements vscode.TreeDataProvider<GatePulseTree
         .map((d) => new DatabaseTreeItem(conn.tenantAlias, conn.connectionGuid, d.name, d.manual));
     };
     try {
-      const result = items(await this.listDatabasesFor(conn.connectionGuid));
+      const result = items(await this.listDatabasesFor(conn.tenantAlias, conn.connectionGuid));
       return result.length ? result : [new MessageTreeItem('No database found', 'info')];
     } catch (err) {
       // Listing can fail (no access to master...) — databases added by hand stay usable regardless.
@@ -326,7 +337,7 @@ export class TenantTreeProvider implements vscode.TreeDataProvider<GatePulseTree
 
   private async getSchemas(db: DatabaseTreeItem): Promise<GatePulseTreeItem[]> {
     try {
-      const objects = await this.listObjectsFor(db.connectionGuid, db.databaseName);
+      const objects = await this.listObjectsFor(db.tenantAlias, db.connectionGuid, db.databaseName);
       if (objects.length === 0) return [new MessageTreeItem('No table, view, procedure or function found', 'info')];
       const schemas = [...new Set(objects.map((o) => o.schema))].sort((a, b) => a.localeCompare(b));
       return schemas.map(
@@ -347,6 +358,7 @@ export class TenantTreeProvider implements vscode.TreeDataProvider<GatePulseTree
   private async getColumns(table: TableTreeItem): Promise<GatePulseTreeItem[]> {
     try {
       const columns = await this.listColumnsFor(
+        table.tenantAlias,
         table.connectionGuid,
         table.databaseName,
         table.schemaName,
@@ -362,6 +374,7 @@ export class TenantTreeProvider implements vscode.TreeDataProvider<GatePulseTree
   private async getParameters(routine: RoutineTreeItem): Promise<GatePulseTreeItem[]> {
     try {
       const parameters = await this.listParametersFor(
+        routine.tenantAlias,
         routine.connectionGuid,
         routine.databaseName,
         routine.schemaName,

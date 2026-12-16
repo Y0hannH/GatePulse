@@ -56,7 +56,7 @@ Consequences worth remembering:
    - the **tenant ID** (Entra ID tenant GUID),
    - the **workspace ID** (the Fabric workspace GUID — visible in the workspace URL).
 2. **Add a connection.** Click the **+** on the tenant row (`Add Connection to Tenant`). Pick one of the connections Fabric lists, or enter a connection GUID by hand. The first connection you add becomes the tenant's **default**.
-3. **Open the panel.** Click the tenant row, or the ▶ button in the sidebar title.
+3. **Open a query tab.** Click the tenant row, or the ▶ button in the sidebar title.
 4. **Pick a database** in the *Database* dropdown (the list is filled from the server) and type a query. Or skip this step: the **New Query** icon on a database row opens a query tab already on that database.
 5. Press **Run** or `Ctrl+Enter`.
 
@@ -83,7 +83,7 @@ Tenant            ← "+" adds a connection
          └─ Functions
 ```
 
-- **Tenant** — the alias, with the default connection's name next to it. Expanding or clicking a tenant makes it the **active tenant** (one tenant is active at a time).
+- **Tenant** — the alias, with its environment label (if set) and the default connection's name next to it. Expanding a tenant only browses it. Clicking it opens a query tab on that tenant (or brings one that is already open to the front). Open query tabs never change tenant because of what you do in the tree. Right-click → **Set Tenant Environment**.
 - **Connection** — shown by name when Fabric reports one, otherwise by GUID. The default one is marked *default*. Right-click → **Remove Connection From Tenant**.
 - **Database** — listed from the server (`sys.databases`). If a database you can query is **not listed** (the login cannot see it in `sys.databases`), use **+** on the connection row to add it by hand. It shows as *added manually* and can be removed with a right-click.
 - **Tables / Views / Procedures / Functions** — under a schema, objects are grouped by kind (only the groups that exist are shown, each with its count).
@@ -100,7 +100,8 @@ The top strip tells you **where you are**:
 
 | Field | Meaning |
 |---|---|
-| **Tenant** | Active tenant, shown as `alias · default connection name`. Changing it switches tenant (and reloads that tenant's defaults). **+** adds a tenant. |
+| **Tenant** | The tenant **this tab** queries, shown as `alias · default connection name`. Changing it moves this tab to the other tenant, on that tenant's default connection and database; other tabs stay where they are. **+** adds a tenant. |
+| **Environment** | The badge above the tenant: `PROD`, `RECETTE`, `DEV` or any label you choose. Click it (or *Set environment*) to change it. See [Production tenants](#production-tenants). |
 | **Connection** | The Fabric connection the query goes through, by name. *Enter a GUID manually…* is the fallback if the list is unavailable or the connection is not in it. ↻ re-lists connections. |
 | **Database** | The database the query runs in, picked from a dropdown; ↻ refreshes the list. Databases you added by hand are included. *Default (master)* uses the connection's default catalog; *Enter a name manually…* is the fallback for a database that is not listed (it is also what you get when the list cannot be loaded). |
 
@@ -117,17 +118,27 @@ Below is the **editor** (CodeMirror):
 - **Run a part of the editor**: select some text and the button becomes **Run selection** — only the selected text is sent, the rest of the editor is not executed. With nothing selected, Run sends the whole editor.
 - The editor can be resized by dragging its bottom edge. The panel remembers your connection, database and query across reloads.
 
-**Query history** (below the results) keeps your last 50 queries — text, tenant, connection, database and success flag, **never the results**. Click an entry to load it into the editor *without* running; click its ▶ to load **and** run. Entries from another tenant switch to that tenant first.
+**Query history** (below the results) keeps your last 50 queries — text, tenant, connection, database and success flag, **never the results**. Click an entry to load it into the editor *without* running; click its ▶ to load **and** run. An entry goes back where it ran: loading one from another tenant moves the tab to that tenant.
 
 ### Several query tabs
 
-Each tab is independent: its own connection, database, query and results, and it can run while another tab runs. Open one with:
+Each tab is independent: its own **tenant**, connection, database, query and results, and it can run while another tab runs. You can keep a tab on a client's production and another on their test environment side by side. Open one with:
 
 - the **New Query** icon (or right-click) on a database row — the tab opens on that database;
-- the **new tab** button in the panel header — same connection and database as the current tab, empty editor;
+- the **new tab** button in the panel header — same tenant, connection and database as the current tab, empty editor;
 - **GatePulse: New Query** in the Command Palette.
 
-The tab title shows its database. `Select Top 100 Rows` and `Search Objects` fill an untouched (empty) tab, or open a new one if the current tab already holds a query — they never overwrite what you are writing. Switching tenant applies to every open tab; the query history is shared.
+The tab title shows its tenant and its database. `Select Top 100 Rows` and `Search Objects` open on the tenant of the object you picked: they fill an untouched (empty) tab, or open a new one if the current tab already holds a query — they never overwrite what you are writing, and never move it to another tenant. The query history is shared.
+
+### Production tenants
+
+Give a tenant an environment label: right-click it in the sidebar → **Set Tenant Environment**, click the badge in the panel, or add `"environment"` to the tenant in the settings. The label is free text and is shown next to the tenant.
+
+When the label **starts with `prod`** (`PROD`, `Production`, `prod-eu`…), the badge turns red and GatePulse **asks for confirmation before running a query that can modify data or schema**. The dialog shows the tenant, the connection, the database and the query, and nothing is sent until you confirm.
+
+It asks when the text to run contains `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, `SELECT … INTO` a permanent table, `EXEC` or a procedure call, `BULK INSERT`, `GRANT`, `REVOKE`, `DENY`, `RESTORE`, `DBCC` or `KILL`. Comments, string literals and quoted identifiers are ignored, as is `INTO` a `#temp` table or a `@table` variable. With a selection, only the selection is checked, since only the selection is sent.
+
+This is a guard against a slip, **not a permission system**: it reads the query text, so a function with side effects, for example, goes through. What a query is allowed to do is decided by the connection's credentials.
 
 ## 5. Results
 
@@ -165,7 +176,7 @@ GatePulse handles this for you:
 | hierarchyid | Text (`ToString()`) |
 | sql_variant | Text (`nvarchar(4000)`) |
 
-Limits of the automatic rewrite: queries starting with `WITH` (CTE) or `EXEC` are not rewritten; a result with unnamed or duplicate column names is not rewritten; and an `ORDER BY` without `TOP` inside a query that has to be wrapped is rejected by SQL Server. In those cases you keep the original error — cast the columns yourself (`CONVERT(varchar(max), col, 1)`, `CAST(col AS nvarchar(max))`, `col.STAsText()`) or leave them out. Turn the feature off with `gatepulse.autoConvertUnsupportedColumns`.
+Limits of the automatic rewrite: a query that can modify data or schema is never re-run, since its write would be sent a second time; queries starting with `WITH` (CTE) or `EXEC` are not rewritten; a result with unnamed or duplicate column names is not rewritten; and an `ORDER BY` without `TOP` inside a query that has to be wrapped is rejected by SQL Server. In those cases you keep the original error — cast the columns yourself (`CONVERT(varchar(max), col, 1)`, `CAST(col AS nvarchar(max))`, `col.STAsText()`) or leave them out. Turn the feature off with `gatepulse.autoConvertUnsupportedColumns`.
 
 ## 7. Limits to know about
 
@@ -195,6 +206,7 @@ An array, normally edited through the **+** buttons, but plain JSON works too:
     "workspaceId": "00000000-0000-0000-0000-000000000000",
     "connectionGuid": "00000000-0000-0000-0000-000000000000",   // default connection
     "databaseName": "MyDb",                                      // pre-filled in the panel
+    "environment": "PROD",                                       // optional badge; "prod…" = confirm writes
     "connections": [
       { "id": "…", "name": "Gateway A", "extraDatabases": ["HiddenDb"] }
     ],
@@ -228,7 +240,8 @@ All commands are in the Command Palette under **GatePulse:**.
 |---|---|
 | Open SQL Panel | Opens (or reveals) the query panel. |
 | New Query | Opens a new query tab (on a database when used from its row in the tree). |
-| Add Tenant / Switch Tenant | Create a tenant entry / change the active one. |
+| Add Tenant / Switch Tenant | Create a tenant entry / move the current query tab to another tenant. |
+| Set Tenant Environment | Set the tenant's badge (`PROD`, `RECETTE`, `DEV`, your own label, or none). |
 | Add Connection to Tenant | Attach a Fabric connection to a tenant (also the **+** on the tenant row). |
 | Remove Connection From Tenant | Detach a connection (right-click a connection). |
 | Add Database to Tenant | Add a database by hand under a connection (the **+** on the connection row). |
@@ -256,7 +269,7 @@ Shortcuts in the editor: `Ctrl+Enter` run (the selection if there is one, otherw
 - **Query history** (last 50) is stored locally in VS Code's state: query text and metadata only, never result rows.
 - **Cached metadata** (database, table and column names) is stored locally; turn it off with `gatepulse.cacheSchemaMetadata`.
 - **Sensitive settings** (tenants, client ID, scopes, log folder) are application-scoped, so an untrusted repository cannot silently redirect your queries to another tenant or workspace.
-- GatePulse does not restrict SQL to read-only — see [section 1](#1-how-it-works). A write you send is executed with the connection's credentials.
+- GatePulse does not restrict SQL to read-only — see [section 1](#1-how-it-works). A write you send is executed with the connection's credentials. On a tenant marked as production it [asks first](#production-tenants).
 
 ## 11. Troubleshooting
 
